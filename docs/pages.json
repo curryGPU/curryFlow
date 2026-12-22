@@ -1,0 +1,9 @@
+{
+  "pages": [
+    {
+      "source": "docs/flow/index.html",
+      "project": "curryplan",
+      "page": "flow"
+    }
+  ]
+}

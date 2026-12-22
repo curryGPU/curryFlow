@@ -1,0 +1,1394 @@
+#!/usr/bin/env python3
+"""Pure-Docker multi-machine pool scheduler: slices NUMA/L3-aligned CPUs and memory from each host's authorized pool
+over SSH and runs every job in its own dedicated Docker container (`docker run -d --init`). Zero remote `executor`.
+
+usage: flow run --machine M [--slot S] [--threads N | --cpus SPEC] [--mem SIZE] [--gpu SPEC] --project P
+                [--commit REV | --here] [--timeout SECONDS] [--clean] [--no-wait] -- COMMAND...
+       flow wait [M:]ID          (also: flow attach) follow a job container to completion
+       flow cancel [M:]ID        stop and clean up a running job container
+       flow log [M:]ID [-n N]    tail a job container's stdout/stderr log
+       flow ls [--machine M]...  list running/recent job containers and host alerts across the pool
+"""
+import argparse
+import base64
+import concurrent.futures
+import fcntl
+import getpass
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import unicodedata
+
+ROOT = os.path.dirname(os.path.realpath(__file__))
+SHA = re.compile(r"[0-9a-f]{40}")
+TIMEOUT_MAX = 86400
+RETRY = 15
+VERDICT = {"exit": "结束", "timeout": "超时", "cancelled": "已取消", "error": "没跑起来", "lost": "丢了"}
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15",
+       "-o", "ServerAliveCountMax=4"]
+
+REMOTE_PY = r'''
+import base64, calendar, collections, fcntl, glob, json, os, pwd, re, shlex, shutil, signal, subprocess, sys, time
+
+os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", "")
+DARWIN = sys.platform == "darwin"
+HAS_NUMA_SYSFS = os.path.exists("/sys/devices/system/node/has_memory")
+BASE = os.path.expanduser("~/curryflow")
+TOKEN_FILE = os.path.expanduser("~/.config/curryflow/github-token")
+SSH_MOUNT = "/opt/cf-ssh"
+KEEP = 7 * 86400
+TMPDIR_KEEP = 3 * 86400
+SLOT_MAX = 50 << 30
+GIT_TIMEOUT = 120
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+ID_RE = re.compile(r"\d{6}-\d{6}-[0-9a-f]{3,8}")
+PATH_DEFAULT = "/opt/tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+def die(msg, code=1):
+    print(f"flow[{REQ.get('machine', '?')}]: {msg}", file=sys.stderr, flush=True)
+    sys.exit(code)
+
+def jload(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+def jdump(path, obj, mode=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp{os.getpid()}"
+    old = os.umask(0o077) if mode == 0o600 else None
+    try:
+        with open(tmp, "w") as f:
+            json.dump(obj, f, ensure_ascii=False)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    finally:
+        if old is not None:
+            os.umask(old)
+
+def cpu_list(spec):
+    out = []
+    for part in str(spec or "").replace(" ", "").split(","):
+        if part:
+            a, _, b = part.partition("-")
+            out.extend(range(int(a), int(b or a) + 1))
+    return sorted(set(out))
+
+def compress_cpus(cs):
+    cs, out, i = sorted(set(cs)), [], 0
+    while i < len(cs):
+        j = i
+        while j + 1 < len(cs) and cs[j + 1] == cs[j] + 1:
+            j += 1
+        out.append(f"{cs[i]}-{cs[j]}" if j > i else str(cs[i]))
+        i = j + 1
+    return ",".join(out)
+
+def mem_bytes(text):
+    if isinstance(text, int):
+        return text
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([KMGT]?)(?:i?B)?\s*", str(text or ""), re.I)
+    return int(float(m.group(1)) * (1024 ** " KMGT".index(m.group(2).upper() or " "))) if m else 0
+
+def fmt_gib(b):
+    g = b / (1024 ** 3)
+    return f"{int(g)}GiB" if abs(g - round(g)) < 1e-6 else f"{g:.1f}GiB"
+
+def docker_runner():
+    if not shutil.which("docker"):
+        die("宿主机未安装 Docker", 99)
+    r = subprocess.run(["docker", "info"], capture_output=True, timeout=15)
+    if r.returncode != 0 and DARWIN and shutil.which("colima"):
+        subprocess.run(["colima", "start"], capture_output=True, timeout=120)
+        r = subprocess.run(["docker", "info"], capture_output=True, timeout=15)
+    if r.returncode == 0:
+        return lambda args, **kw: subprocess.run(["docker", *args], **kw)
+    if shutil.which("sg"):
+        r2 = subprocess.run(["sg", "docker", "-c", "docker info"], capture_output=True, timeout=15)
+        if r2.returncode == 0:
+            return lambda args, **kw: subprocess.run(["sg", "docker", "-c", shlex.join(["docker", *args])], **kw)
+    die("无法连接 Docker daemon（检查 docker 服务与用户组权限）", 99)
+
+DOCKER = None
+def dkr(args, capture=True, text=True, timeout=60, check=False):
+    global DOCKER
+    if DOCKER is None:
+        DOCKER = docker_runner()
+    r = DOCKER(args, capture_output=capture, text=text, timeout=timeout)
+    if check and r.returncode != 0:
+        err = (r.stderr or r.stdout or "").strip()[-400:]
+        die(f"docker {' '.join(args[:3])} 失败：{err}", 99)
+    return r
+
+def parse_iso_ts(s):
+    if not s or s.startswith("0001-"):
+        return None
+    m = re.match(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})", s)
+    if not m:
+        return None
+    return int(calendar.timegm(tuple(int(x) for x in m.groups())))
+
+def pool_spec(m):
+    p = dict(m.get("pool") or {})
+    slots = m.get("slots") or {}
+    if not p.get("cpus"):
+        all_c = []
+        for s in slots.values():
+            if s.get("cpus"):
+                all_c.extend(cpu_list(s["cpus"]))
+        p["cpus"] = compress_cpus(all_c)
+    if not p.get("mem"):
+        mems = [mem_bytes(s["mem"]) for s in slots.values() if s.get("mem")]
+        p["mem"] = fmt_gib(max(mems) if len(set(s.get("container") for s in slots.values())) == 1 and mems else sum(mems)) if mems else "64GiB"
+    if "gpus" not in p:
+        gs = []
+        for s in slots.values():
+            g = s.get("gpu")
+            if isinstance(g, (str, int)) and not isinstance(g, bool):
+                for part in str(g).split(","):
+                    if part.strip() and part.strip() not in gs:
+                        gs.append(part.strip())
+        p["gpus"] = gs
+    p.setdefault("image", "curry-pool-24.04")
+    p.setdefault("work_root", "~/curryflow/slots")
+    return p
+
+def read_sys_cpulist(path):
+    try:
+        return cpu_list(open(path).read().strip())
+    except OSError:
+        return []
+
+def host_topology(allowed_cpus):
+    allowed = set(allowed_cpus)
+    numa_of, l3_of, core_of = {}, {}, {}
+    mem_nodes = set(read_sys_cpulist("/sys/devices/system/node/has_memory") or [0])
+    if os.path.isdir("/sys/devices/system/node"):
+        for d in sorted(os.listdir("/sys/devices/system/node")):
+            if d.startswith("node") and d[4:].isdigit():
+                nid = int(d[4:])
+                for c in read_sys_cpulist(f"/sys/devices/system/node/{d}/cpulist"):
+                    if c in allowed:
+                        numa_of[c] = nid
+    for c in sorted(allowed):
+        numa_of.setdefault(c, 0)
+        sibs = [x for x in read_sys_cpulist(f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list") if x in allowed]
+        core_of[c] = min(sibs) if sibs else c
+        l3 = [x for x in read_sys_cpulist(f"/sys/devices/system/cpu/cpu{c}/cache/index3/shared_cpu_list") if x in allowed]
+        l3_of[c] = min(l3) if l3 else core_of[c]
+    return numa_of, l3_of, core_of, mem_nodes
+
+def cpuset_mems_for(cpus, numa_of, mem_nodes):
+    nodes = sorted({numa_of.get(c, 0) for c in cpus} & mem_nodes)
+    if not nodes:
+        nodes = sorted(mem_nodes) or [0]
+    return compress_cpus(nodes)
+
+def allocate_cpus(pool_cpus, used_cpus, req_cpus_spec, req_threads):
+    allowed = set(pool_cpus)
+    free = allowed - set(used_cpus)
+    numa_of, l3_of, core_of, mem_nodes = host_topology(allowed)
+    if req_cpus_spec:
+        want = set(cpu_list(req_cpus_spec))
+        outside = want - allowed
+        if outside:
+            die(f"请求的核 {compress_cpus(outside)} 超出本机授权池 {compress_cpus(allowed)}", 99)
+        busy = want & set(used_cpus)
+        if busy:
+            die(f"请求的核 {compress_cpus(busy)} 已被其他在跑容器占用（flow ls 查看）", 99)
+        chosen = sorted(want)
+        return chosen, cpuset_mems_for(chosen, numa_of, mem_nodes)
+
+    n = int(req_threads)
+    if n <= 0:
+        die("请求的线程数必须 >= 1", 99)
+    if len(free) < n:
+        die(f"授权核池空闲不足：需要 {n} 线程，当前仅剩 {len(free)}/{len(allowed)} 空闲（flow ls 查看）", 99)
+
+    # Hierarchy: NUMA -> L3 (CCD/CCX) -> Physical Core (keeping SMT siblings together to avoid cross-job core sharing)
+    by_numa = collections.defaultdict(lambda: collections.defaultdict(lambda: collections.defaultdict(list)))
+    for c in sorted(free):
+        by_numa[numa_of[c]][l3_of[c]][core_of[c]].append(c)
+
+    def pick_from_numa(nids, need):
+        picked = []
+        for nid in nids:
+            l3_map = by_numa[nid]
+            # Sort L3 domains: prefer complete/larger L3 domains when need >= l3_size, else tightest fit
+            l3_items = []
+            for lid, cores in l3_map.items():
+                flat = [c for sibs in cores.values() for c in sibs]
+                l3_items.append((lid, cores, flat))
+            l3_items.sort(key=lambda x: (0 if len(x[2]) >= min(need - len(picked), 8) else 1, -len(x[2]), x[0]))
+            for lid, cores, _ in l3_items:
+                # Prefer full physical cores (all SMT siblings free) before partial cores
+                core_groups = sorted(cores.values(), key=lambda sibs: (-len(sibs), sibs[0]))
+                for sibs in core_groups:
+                    if len(picked) >= need:
+                        break
+                    rem = need - len(picked)
+                    if len(sibs) <= rem:
+                        picked.extend(sibs)
+                    else:
+                        picked.extend(sibs[:rem])
+                if len(picked) >= need:
+                    return sorted(picked)
+        return sorted(picked)
+
+    # Prefer fitting entirely inside a single NUMA node with tightest sufficient capacity
+    numa_counts = sorted(((len([c for l3 in by_numa[nid].values() for s in l3.values() for c in s]), nid) for nid in by_numa))
+    single = [nid for cnt, nid in numa_counts if cnt >= n]
+    if single:
+        chosen = pick_from_numa([single[0]], n)
+    else:
+        order = [nid for _, nid in sorted(numa_counts, reverse=True)]
+        chosen = pick_from_numa(order, n)
+    return chosen, cpuset_mems_for(chosen, numa_of, mem_nodes)
+
+def pid_exists(pid):
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+def active_reservations():
+    resv_dir = os.path.join(BASE, "resv")
+    out = []
+    if not os.path.isdir(resv_dir):
+        return out
+    now = time.time()
+    for p in glob.glob(os.path.join(resv_dir, "*.json")):
+        d = jload(p)
+        if not d:
+            continue
+        pid = d.get("pid", 0)
+        if pid_exists(pid) and (now - d.get("at", 0)) < 1800:
+            out.append(d)
+        else:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+    return out
+
+def inspect_all_cf(include_exited=True):
+    args = ["ps", "-aq" if include_exited else "-q", "--filter", "label=curryflow=1"]
+    ids = dkr(args).stdout.split()
+    if not ids:
+        return []
+    r = dkr(["inspect", *ids])
+    return json.loads(r.stdout or "[]") if r.returncode == 0 else []
+
+def sweep_old():
+    now = time.time()
+    for c in inspect_all_cf(include_exited=True):
+        st = c.get("State") or {}
+        if st.get("Running"):
+            continue
+        fin = parse_iso_ts(st.get("FinishedAt")) or parse_iso_ts(c.get("Created")) or 0
+        if fin and now - fin > KEEP:
+            dkr(["rm", "-f", c["Id"]], timeout=30)
+            rid = ((c.get("Config") or {}).get("Labels") or {}).get("cf.id")
+            if rid:
+                try:
+                    os.unlink(os.path.join(BASE, "meta", f"{rid}.json"))
+                except OSError:
+                    pass
+    for mp in glob.glob(os.path.join(BASE, "meta", "*.json")):
+        try:
+            if now - os.stat(mp).st_mtime > KEEP * 2:
+                os.unlink(mp)
+        except OSError:
+            pass
+
+def ssh_cmd_host(proxy=None):
+    s = ("ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new"
+         " -o ServerAliveInterval=15 -o ServerAliveCountMax=3")
+    if proxy:
+        s += f" -o 'ProxyCommand=nc -X connect -x {proxy} %h %p'"
+    return s
+
+def container_ssh(proxy=None):
+    keys = [k for k in ("id_ed25519", "id_ecdsa", "id_rsa") if os.path.isfile(os.path.expanduser(f"~/.ssh/{k}"))]
+    return shlex.join(["ssh", "-F", "none", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+                       "-o", f"UserKnownHostsFile={SSH_MOUNT}/known_hosts", "-o", "StrictHostKeyChecking=accept-new",
+                       "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
+                       *(["-o", f"ProxyCommand=nc -X connect -x {proxy} %h %p"] if proxy else []),
+                       *[a for k in keys for a in ("-i", f"{SSH_MOUNT}/{k}")]])
+
+def host_git(cwd, *args, proxy=None, timeout=GIT_TIMEOUT):
+    env = {**os.environ, "GIT_SSH_COMMAND": ssh_cmd_host(proxy), "GIT_TERMINAL_PROMPT": "0"}
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env=env, timeout=timeout)
+    if r.returncode != 0:
+        die(f"git {' '.join(args[:3])} 失败：{(r.stderr or r.stdout).strip()[-400:]}", 99)
+    return r.stdout
+
+def ensure_mirror_commit(project, repo, sha, proxy=None):
+    mirror = os.path.join(BASE, "mirror", f"{project}.git")
+    os.makedirs(os.path.dirname(mirror), exist_ok=True)
+    with open(mirror + ".lock", "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        if not os.path.isdir(mirror):
+            subprocess.run(["git", "init", "-q", "--bare", mirror], check=True)
+            subprocess.run(["git", "-C", mirror, "config", "uploadpack.allowAnySHA1InWant", "true"], check=True)
+        has = lambda: subprocess.run(["git", "-C", mirror, "cat-file", "-e", f"{sha}^{{commit}}"],
+                                     capture_output=True).returncode == 0
+        if not has():
+            env = {**os.environ, "GIT_SSH_COMMAND": ssh_cmd_host(proxy), "GIT_TERMINAL_PROMPT": "0"}
+            subprocess.run(["git", "-C", mirror, "fetch", "-q", "--no-tags", repo, sha],
+                           env=env, capture_output=True, timeout=300)
+            if not has():
+                host_git(mirror, "fetch", "-q", "--no-tags", "--prune", repo, "+refs/heads/*:refs/gh/*",
+                         proxy=proxy, timeout=300)
+            if not has():
+                die(f"{repo} 上取不到提交 {sha}（未推 GitHub 的本地提交请加 --here）", 99)
+    return mirror
+
+def dir_bytes(path):
+    total = 0
+    for top, dirs, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(top, f)).st_size
+            except OSError:
+                pass
+    return total
+
+def cap_workdir(workdir, keep_project):
+    if not os.path.isdir(workdir) or dir_bytes(workdir) <= SLOT_MAX:
+        return
+    cands = []
+    for name in os.listdir(workdir):
+        if name == keep_project or name.startswith("."):
+            continue
+        bdir = os.path.join(workdir, name, ".build")
+        if os.path.isdir(bdir):
+            stamp = os.path.join(bdir, ".cf-env.json")
+            mt = os.stat(stamp).st_mtime if os.path.exists(stamp) else 0
+            cands.append((mt, bdir))
+    for _, bdir in sorted(cands):
+        shutil.rmtree(bdir, ignore_errors=True)
+        if dir_bytes(workdir) <= SLOT_MAX:
+            break
+
+def sweep_tmpdir(path):
+    if not os.path.isdir(path):
+        return
+    cutoff = time.time() - TMPDIR_KEEP
+    for top, dirs, files in os.walk(path, topdown=False):
+        for name in files:
+            p = os.path.join(top, name)
+            try:
+                if os.lstat(p).st_mtime < cutoff:
+                    os.unlink(p)
+            except OSError:
+                pass
+
+def prepare_worktree(workdir, project, mirror, sha, clean, deps_cache, image):
+    os.makedirs(workdir, exist_ok=True)
+    tree = os.path.join(workdir, project)
+    if not os.path.isdir(os.path.join(tree, ".git")):
+        tmp = f"{tree}.tmp{os.getpid()}"
+        shutil.rmtree(tmp, ignore_errors=True)
+        subprocess.run(["git", "clone", "-q", "--no-checkout", mirror, tmp], check=True)
+        os.replace(tmp, tree)
+    for pat in ("*.lock", "refs/**/*.lock", "logs/**/*.lock"):
+        for lf in glob.glob(os.path.join(tree, ".git", pat), recursive=True):
+            try:
+                os.unlink(lf)
+            except OSError:
+                pass
+    if subprocess.run(["git", "-C", tree, "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode != 0:
+        subprocess.run(["git", "-C", tree, "fetch", "-q", "--no-tags", "--no-recurse-submodules", mirror, sha],
+                       check=True)
+    subprocess.run(["git", "-C", tree, "-c", "advice.detachedHead=false", "checkout", "-q", "-f", "--detach", sha],
+                   check=True)
+    subprocess.run(["git", "-C", tree, "clean", "-fdq"], check=True)
+    stamp_path = os.path.join(tree, ".build", ".cf-env.json")
+    deps_path = os.path.join(tree, "deps.json")
+    cur_env = {"deps": open(deps_path).read() if os.path.isfile(deps_path) else "",
+               "cache": deps_cache, "image": image}
+    old_env = jload(stamp_path)
+    if clean or (old_env is not None and old_env != cur_env):
+        shutil.rmtree(os.path.join(tree, ".build"), ignore_errors=True)
+    os.makedirs(os.path.join(tree, ".build", "tmp"), exist_ok=True)
+    jdump(stamp_path, cur_env)
+    sweep_tmpdir(os.path.join(tree, ".build", "tmp"))
+    cap_workdir(workdir, project)
+    return tree
+
+def prepare_etc_overlay(image, workdir, uid, gid, user, home):
+    etc_dir = os.path.join(BASE, "etc")
+    os.makedirs(etc_dir, exist_ok=True)
+    base_pw = os.path.join(etc_dir, "base.passwd")
+    base_gr = os.path.join(etc_dir, "base.group")
+    if not os.path.isfile(base_pw) or not os.path.isfile(base_gr):
+        pw = dkr(["run", "--rm", image, "cat", "/etc/passwd"], check=True).stdout
+        gr = dkr(["run", "--rm", image, "cat", "/etc/group"], check=True).stdout
+        open(base_pw, "w").write(pw)
+        open(base_gr, "w").write(gr)
+    pw_lines = [l for l in open(base_pw).read().splitlines()
+                if l and not l.startswith(f"{user}:") and f":{uid}:" not in l]
+    pw_lines.append(f"{user}:x:{uid}:{gid}:curryflow:{home}:/bin/bash")
+    gr_lines = [l for l in open(base_gr).read().splitlines()
+                if l and not l.startswith(f"{user}:") and f":{gid}:" not in l]
+    gr_lines.append(f"{user}:x:{gid}:")
+    pw_out = os.path.join(workdir, ".cf-passwd")
+    gr_out = os.path.join(workdir, ".cf-group")
+    open(pw_out, "w").write("\n".join(pw_lines) + "\n")
+    open(gr_out, "w").write("\n".join(gr_lines) + "\n")
+    return pw_out, gr_out
+
+def op_mirror():
+    project = REQ["project"]
+    mirror = os.path.join(BASE, "mirror", f"{project}.git")
+    os.makedirs(os.path.dirname(mirror), exist_ok=True)
+    if not os.path.isdir(mirror):
+        subprocess.run(["git", "init", "-q", "--bare", mirror], check=True)
+        subprocess.run(["git", "-C", mirror, "config", "uploadpack.allowAnySHA1InWant", "true"], check=True)
+    print(mirror)
+
+def op_start():
+    m = REQ["mconf"]
+    pool = pool_spec(m)
+    image = pool["image"]
+    if dkr(["image", "inspect", image]).returncode != 0:
+        die(f"本机未构建 Docker 镜像 {image}（先跑 templates/pool/container/make-image.sh）", 99)
+
+    project, sha, repo = REQ["project"], REQ["commit"], REQ["repo"]
+    proxy = m.get("proxy")
+    mirror = ensure_mirror_commit(project, repo, sha, proxy=proxy)
+
+    rid = time.strftime("%y%m%d-%H%M%S", time.gmtime()) + "-" + os.urandom(2).hex()[:3]
+    os.makedirs(BASE, exist_ok=True)
+    lock_path = os.path.join(BASE, "docker.lock")
+    resv_path = os.path.join(BASE, "resv", f"{rid}.json")
+
+    slot = REQ.get("slot") or ""
+    slots_cfg = m.get("slots") or {}
+    scfg = slots_cfg.get(slot) or {}
+    if slot and slot not in slots_cfg:
+        die(f"没有预设槽位 {slot}（可选：{'、'.join(slots_cfg) or '无'}，或直接省略 --slot 从授权池动态分核）", 99)
+    if scfg.get("owner") and scfg["owner"] != project:
+        die(f"槽位 {slot} 专供 {scfg['owner']} 使用，换别的槽位", 99)
+
+    pool_cpus = cpu_list(pool["cpus"])
+    if not pool_cpus:
+        die("这台机器没有配置 Docker 授权核池", 99)
+    pool_mem = mem_bytes(pool["mem"])
+
+    req_cpus_spec = REQ.get("cpus")
+    if not req_cpus_spec and scfg.get("fixed_cpus"):
+        req_cpus_spec = scfg["fixed_cpus"]
+    elif not req_cpus_spec and scfg.get("cpus") and set(cpu_list(scfg["cpus"])) != set(pool_cpus) and not scfg.get("threads"):
+        # Disjoint static slot
+        req_cpus_spec = scfg["cpus"]
+
+    default_threads = scfg.get("threads") or pool.get("default_threads") or max(1, len(pool_cpus) // max(1, len(slots_cfg) or 1))
+    req_threads = REQ.get("threads") or (len(cpu_list(req_cpus_spec)) if req_cpus_spec else int(default_threads))
+
+    default_mem_str = scfg.get("mem") or pool.get("default_mem") or fmt_gib(max(1 << 30, pool_mem * req_threads // len(pool_cpus)))
+    req_mem = mem_bytes(REQ.get("mem") or default_mem_str)
+    if req_mem <= 0:
+        req_mem = max(4 << 30, pool_mem // 4)
+
+    gpu_req = REQ.get("gpu")
+    if gpu_req is None:
+        sg = scfg.get("gpu")
+        if isinstance(sg, (str, int)) and not isinstance(sg, bool):
+            gpu_req = str(sg)
+        else:
+            gpu_req = ""
+    elif gpu_req in ("none", "false", "False"):
+        gpu_req = ""
+
+    with open(lock_path, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        sweep_old()
+        running_ctrs = inspect_all_cf(include_exited=False)
+        resvs = active_reservations()
+
+        used_cpus = set()
+        used_mem = 0
+        used_gpus = set()
+        used_slots = {}
+        used_workdirs = set()
+
+        for c in running_ctrs:
+            hc = c.get("HostConfig") or {}
+            lb = (c.get("Config") or {}).get("Labels") or {}
+            cid = lb.get("cf.id") or c["Name"].lstrip("/")
+            used_cpus.update(cpu_list(hc.get("CpusetCpus") or lb.get("cf.cpus") or ""))
+            used_mem += int(hc.get("Memory") or mem_bytes(lb.get("cf.mem")) or 0)
+            if lb.get("cf.gpu"):
+                used_gpus.update(x.strip() for x in lb["cf.gpu"].split(",") if x.strip())
+            if lb.get("cf.slot") and not lb["cf.slot"].startswith("auto"):
+                used_slots[lb["cf.slot"]] = cid
+            if lb.get("cf.workdir"):
+                used_workdirs.add(lb["cf.workdir"])
+
+        for rv in resvs:
+            used_cpus.update(cpu_list(rv.get("cpus", "")))
+            used_mem += int(rv.get("mem_bytes", 0))
+            if rv.get("gpu"):
+                used_gpus.update(x.strip() for x in rv["gpu"].split(",") if x.strip())
+            if rv.get("slot") and not rv["slot"].startswith("auto"):
+                used_slots[rv["slot"]] = rv["id"]
+            if rv.get("workdir"):
+                used_workdirs.add(rv["workdir"])
+
+        for name, cfg in slots_cfg.items():
+            if cfg.get("owner") and name != slot and name not in used_slots:
+                used_cpus.update(cpu_list(cfg.get("fixed_cpus") or ""))
+                used_mem += mem_bytes(cfg.get("mem")) or 0
+
+        if slot and slot in used_slots:
+            die(f"槽位 {slot} 正在运行作业 {used_slots[slot]}（flow wait / flow cancel，或省略 --slot 动态分配空闲核）", 99)
+
+        if gpu_req:
+            want_gpus = [x.strip() for x in str(gpu_req).split(",") if x.strip()]
+            allowed_gpus = set(str(x) for x in (pool.get("gpus") or []))
+            if allowed_gpus and not set(want_gpus).issubset(allowed_gpus):
+                die(f"请求的 GPU {gpu_req} 不在授权列表 {sorted(allowed_gpus)} 中", 99)
+            busy_g = set(want_gpus) & used_gpus
+            if busy_g:
+                die(f"请求的 GPU {','.join(sorted(busy_g))} 已被其他在跑作业占用", 99)
+
+        if pool_mem and used_mem + req_mem > pool_mem:
+            die(f"授权内存不足：请求 {fmt_gib(req_mem)}，当前已占 {fmt_gib(used_mem)} / {fmt_gib(pool_mem)}", 99)
+
+        chosen_cpus, cpuset_mems = allocate_cpus(pool_cpus, used_cpus, req_cpus_spec, req_threads)
+        cpus_spec = compress_cpus(chosen_cpus)
+
+        work_root = os.path.expanduser(pool.get("work_root") or "~/curryflow/slots")
+        if slot:
+            workdir = os.path.expanduser(scfg.get("dir") or os.path.join(work_root, slot))
+            if workdir in used_workdirs:
+                die(f"工作目录 {workdir} 正在被其他容器占用", 99)
+            slot_label = slot
+        else:
+            k = 0
+            while os.path.join(work_root, f"w{k}") in used_workdirs:
+                k += 1
+            workdir = os.path.join(work_root, f"w{k}")
+            slot_label = f"w{k}"
+
+        jdump(resv_path, {"id": rid, "pid": os.getpid(), "at": time.time(), "cpus": cpus_spec,
+                          "mem_bytes": req_mem, "gpu": gpu_req, "slot": slot_label, "workdir": workdir})
+
+    try:
+        deps_cache = os.path.expanduser(m["deps_cache"]) if m.get("deps_cache") else os.path.expanduser("~/deps/cache")
+        deps_tools = os.path.expanduser(m.get("deps_tools") or os.path.join(os.path.dirname(deps_cache), "tools"))
+        os.makedirs(deps_cache, exist_ok=True)
+        os.makedirs(deps_tools, exist_ok=True)
+
+        tree = prepare_worktree(workdir, project, mirror, sha, REQ.get("clean", False), deps_cache, image)
+        uid, gid = os.getuid(), os.getgid()
+        user = pwd.getpwuid(uid).pw_name
+        home = os.path.join(workdir, ".home")
+        os.makedirs(home, exist_ok=True)
+        pw_file, gr_file = prepare_etc_overlay(image, workdir, uid, gid, user, home)
+
+        argv = REQ["argv"]
+        cmd_str = argv[0] if len(argv) == 1 else shlex.join(argv)
+        timeout_s = int(REQ["timeout"])
+        start_ts = int(time.time())
+
+        env = {
+            "HOME": home, "USER": user, "LOGNAME": user, "SHELL": "/bin/bash", "LANG": "C.UTF-8",
+            "PATH": PATH_DEFAULT, "PYTHONDONTWRITEBYTECODE": "1",
+            "TMPDIR": os.path.join(tree, ".build", "tmp"),
+            "CF_JOB": rid, "CF_MACHINE": REQ["machine"], "CF_SLOT": slot_label,
+            "CF_CPUS": cpus_spec, "CF_THREADS": str(len(chosen_cpus)),
+            "CF_MEM_GB": str(max(1, req_mem // (1024 ** 3))),
+            "CF_PROJECT": project, "CF_COMMIT": sha,
+            "CF_DEPS_CACHE": deps_cache,
+            "GIT_SSH_COMMAND": container_ssh(proxy),
+            "CUDA_VISIBLE_DEVICES": gpu_req if gpu_req else "",
+        }
+        if proxy:
+            url = "http://" + proxy
+            env.update({"http_proxy": url, "https_proxy": url, "HTTP_PROXY": url, "HTTPS_PROXY": url,
+                        "no_proxy": "localhost,127.0.0.1,::1", "NO_PROXY": "localhost,127.0.0.1,::1"})
+        for ek, ev in (m.get("env") or {}).items():
+            val = str(ev).replace("~/", os.path.expanduser("~/"))
+            if ek == "PATH" and "/opt/tools/bin" not in val:
+                val = "/opt/tools/bin:" + val
+            env[ek] = val
+
+        meta = {
+            "id": rid, "machine": REQ["machine"], "slot": slot_label, "project": project,
+            "commit": sha, "cmd": cmd_str, "who": REQ["who"], "start": start_ts,
+            "timeout": timeout_s, "cpus": cpus_spec, "threads": len(chosen_cpus),
+            "mem": fmt_gib(req_mem), "mem_bytes": req_mem, "gpu": gpu_req, "workdir": workdir,
+        }
+        jdump(os.path.join(BASE, "meta", f"{rid}.json"), meta, mode=0o600)
+
+        clean_cmd_label = re.sub(r"\s+", " ", cmd_str).strip()[:180]
+        run_args = [
+            "run", "-d", "--init",
+            "--name", f"cf-{rid}",
+            "-u", f"{uid}:{gid}",
+            "--cpuset-cpus", cpus_spec,
+            *(["--cpuset-mems", cpuset_mems] if HAS_NUMA_SYSFS else []),
+            *(["--platform", REQ["platform"]] if REQ.get("platform") else []),
+            "--memory", str(req_mem),
+            "--memory-swap", str(req_mem),
+            "--shm-size", str(pool.get("shm_size") or "16g"),
+            "--log-driver", "json-file",
+            "--log-opt", "max-size=256m",
+            "--log-opt", "max-file=1",
+            "-w", tree,
+            "-v", f"{workdir}:{workdir}",
+            "-v", f"{deps_cache}:{deps_cache}",
+            "-v", f"{deps_tools}:/opt/tools:ro",
+            "-v", f"{os.path.expanduser('~/.ssh')}:{SSH_MOUNT}:ro",
+            "-v", f"{pw_file}:/etc/passwd:ro",
+            "-v", f"{gr_file}:/etc/group:ro",
+            "--label", "curryflow=1",
+            "--label", f"cf.id={rid}",
+            "--label", f"cf.machine={REQ['machine']}",
+            "--label", f"cf.slot={slot_label}",
+            "--label", f"cf.project={project}",
+            "--label", f"cf.commit={sha}",
+            "--label", f"cf.who={REQ['who']}",
+            "--label", f"cf.cmd={clean_cmd_label}",
+            "--label", f"cf.start={start_ts}",
+            "--label", f"cf.timeout={timeout_s}",
+            "--label", f"cf.cpus={cpus_spec}",
+            "--label", f"cf.mem={fmt_gib(req_mem)}",
+            "--label", f"cf.gpu={gpu_req}",
+            "--label", f"cf.workdir={workdir}",
+        ]
+        if os.path.isfile(TOKEN_FILE):
+            run_args.extend(["-v", f"{TOKEN_FILE}:/run/cf-gh-token:ro"])
+        if proxy and (proxy.startswith("127.") or proxy.startswith("localhost")):
+            run_args.extend(["--network", "host"])
+        else:
+            run_args.extend(["--hostname", f"cf-{REQ['machine']}-{slot_label}"])
+        if gpu_req:
+            run_args.extend(["--gpus", f"device={gpu_req}"])
+        for ek, ev in env.items():
+            run_args.extend(["-e", f"{ek}={ev}"])
+
+        inner = (
+            'if [ -r /run/cf-gh-token ]; then export GH_TOKEN="$(tr -d \'\\r\\n\' </run/cf-gh-token)"; fi; '
+            f'exec timeout --signal=TERM --kill-after=15 {timeout_s}s bash -c "$1"'
+        )
+        run_args.extend([image, "bash", "-c", inner, "cf-job", cmd_str])
+
+        with open(lock_path, "w") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            dkr(run_args, check=True, timeout=120)
+            try:
+                os.unlink(resv_path)
+            except OSError:
+                pass
+    except BaseException:
+        try:
+            os.unlink(resv_path)
+        except OSError:
+            pass
+        raise
+
+    print(json.dumps({"id": rid, "slot": slot_label, "cpus": cpus_spec, "threads": len(chosen_cpus),
+                      "mem": fmt_gib(req_mem), "gpu": gpu_req}))
+
+def tail_container(cid, n=40):
+    if n <= 0:
+        return []
+    r = dkr(["logs", "--tail", str(n), cid], timeout=30)
+    raw = (r.stdout or "") + (r.stderr or "")
+    return [ANSI.sub("", l.rstrip("\r")) for l in raw.splitlines()][-n:]
+
+def summarize_container(c, tail_n=40):
+    lb = (c.get("Config") or {}).get("Labels") or {}
+    st = c.get("State") or {}
+    hc = c.get("HostConfig") or {}
+    rid = lb.get("cf.id") or c["Name"].lstrip("/").removeprefix("cf-")
+    meta = jload(os.path.join(BASE, "meta", f"{rid}.json")) or {}
+    start = int(meta.get("start") or lb.get("cf.start") or parse_iso_ts(st.get("StartedAt")) or time.time())
+    timeout_s = int(meta.get("timeout") or lb.get("cf.timeout") or 14400)
+    cpus = lb.get("cf.cpus") or hc.get("CpusetCpus") or ""
+    slot = lb.get("cf.slot") or meta.get("slot") or "-"
+    d = {
+        "id": rid,
+        "machine": lb.get("cf.machine") or meta.get("machine") or REQ.get("machine"),
+        "slot": slot,
+        "cpus": cpus,
+        "threads": len(cpu_list(cpus)),
+        "mem": lb.get("cf.mem") or meta.get("mem") or "",
+        "gpu": lb.get("cf.gpu") or meta.get("gpu") or "",
+        "project": meta.get("project") or lb.get("cf.project") or "?",
+        "commit": meta.get("commit") or lb.get("cf.commit") or "",
+        "cmd": meta.get("cmd") or lb.get("cf.cmd") or "",
+        "who": meta.get("who") or lb.get("cf.who") or "",
+        "start": start,
+        "log": f"docker logs cf-{rid}",
+    }
+    lines = tail_container(c["Id"], tail_n)
+    d["last"] = next((x for x in reversed(lines) if x.strip()), "")
+    if st.get("Running") or st.get("Status") == "created":
+        d["running"] = True
+    else:
+        end = parse_iso_ts(st.get("FinishedAt")) or int(time.time())
+        end = max(end, start)
+        secs = end - start
+        code = int(st.get("ExitCode", 1))
+        note_txt = ""
+        if meta.get("cancelled"):
+            reason, code = "cancelled", 143
+        elif st.get("OOMKilled"):
+            reason = "exit"
+            code = code or 137
+            note_txt = "容器超出内存上限被内核 OOMKilled"
+        elif code == 124 and secs >= max(1, timeout_s - 3):
+            reason = "timeout"
+            note_txt = f"超过 {timeout_s} 秒超时结束"
+        else:
+            reason = "exit"
+        d.update(code=code, reason=reason, note=note_txt, end=end, secs=secs, tail=lines)
+    return d
+
+def read_alerts(machine):
+    return (jload(os.path.join(BASE, "exec", machine, "alerts.json")) or {}).get("alerts") or []
+
+def find_one(rid):
+    r = dkr(["inspect", f"cf-{rid}"])
+    if r.returncode != 0:
+        die(f"这台机器上没有作业容器 cf-{rid}", 1)
+    arr = json.loads(r.stdout or "[]")
+    if not arr:
+        die(f"这台机器上没有作业容器 cf-{rid}", 1)
+    return arr[0]
+
+def op_wait():
+    rid, machine = REQ["id"], REQ["machine"]
+    seen = set()
+    while True:
+        for al in read_alerts(machine):
+            key = (al.get("what"), al.get("since"))
+            if key not in seen:
+                seen.add(key)
+                print("CF-ALERT " + json.dumps(al, ensure_ascii=False), flush=True)
+        c = find_one(rid)
+        st = c.get("State") or {}
+        if not st.get("Running") and st.get("Status") != "created":
+            print("CF-END " + json.dumps(summarize_container(c, 40), ensure_ascii=False), flush=True)
+            return
+        time.sleep(3)
+
+def op_cancel():
+    rid = REQ["id"]
+    meta_path = os.path.join(BASE, "meta", f"{rid}.json")
+    meta = jload(meta_path) or {"id": rid}
+    meta["cancelled"] = True
+    jdump(meta_path, meta, mode=0o600)
+    c = find_one(rid)
+    if (c.get("State") or {}).get("Running"):
+        dkr(["stop", "-t", "3", f"cf-{rid}"], timeout=25)
+        dkr(["kill", f"cf-{rid}"], timeout=10)
+    c = find_one(rid)
+    print("CF-END " + json.dumps(summarize_container(c, 40), ensure_ascii=False), flush=True)
+
+def op_log():
+    rid, n = REQ["id"], int(REQ.get("n") or 100)
+    find_one(rid)
+    r = dkr(["logs", "--tail", str(n), f"cf-{rid}"], capture=False, timeout=60)
+    sys.exit(r.returncode)
+
+def op_ls():
+    machine = REQ["machine"]
+    ctrs = inspect_all_cf(include_exited=True)
+    jobs = []
+    for c in ctrs:
+        d = summarize_container(c, tail_n=5)
+        d.pop("tail", None)
+        jobs.append(d)
+    jobs.sort(key=lambda x: x.get("id") or "", reverse=True)
+    print(json.dumps({"machine": machine, "jobs": jobs, "alerts": read_alerts(machine)}, ensure_ascii=False))
+
+def colab_dir():
+    return os.path.join(BASE, "colab-job")
+
+def colab_summarize(jdir, tail_n=40):
+    meta = jload(os.path.join(jdir, "meta.json")) or {}
+    ex = jload(os.path.join(jdir, "exit.json"))
+    log_p = os.path.join(jdir, "log")
+    lines = []
+    if tail_n > 0 and os.path.isfile(log_p):
+        raw = open(log_p, errors="replace").read().splitlines()
+        lines = [ANSI.sub("", l.rstrip("\r")) for l in raw[-tail_n:]]
+    d = {
+        "id": meta.get("id"), "machine": meta.get("machine") or REQ.get("machine"),
+        "slot": meta.get("slot", "c0"), "cpus": meta.get("cpus", "0-7"),
+        "threads": meta.get("threads", 8), "mem": meta.get("mem", "48GiB"), "gpu": "",
+        "project": meta.get("project", "?"), "commit": meta.get("commit", ""),
+        "cmd": meta.get("cmd", ""), "who": meta.get("who", ""),
+        "start": meta.get("start", 0), "log": log_p,
+        "last": next((x for x in reversed(lines) if x.strip()), ""),
+    }
+    if ex:
+        d.update(code=ex["code"], reason=ex["reason"], note=ex.get("note", ""),
+                 end=ex["end"], secs=max(0, ex["end"] - d["start"]), tail=lines)
+    else:
+        alive = pid_exists(meta.get("pgid", 0))
+        if not alive:
+            now_i = int(time.time())
+            ex = {"code": 255, "reason": "lost", "note": "Colab 实例重启或进程已退出", "end": now_i}
+            jdump(os.path.join(jdir, "exit.json"), ex)
+            d.update(code=255, reason="lost", note=ex["note"], end=now_i, secs=max(0, now_i - d["start"]), tail=lines)
+        else:
+            d["running"] = True
+    return d
+
+def colab_op_start():
+    m = REQ["mconf"]
+    project, sha, repo = REQ["project"], REQ["commit"], REQ["repo"]
+    mirror = ensure_mirror_commit(project, repo, sha, proxy=m.get("proxy"))
+    cdir = colab_dir()
+    os.makedirs(cdir, exist_ok=True)
+    with open(os.path.join(cdir, "colab.lock"), "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        for jd in glob.glob(os.path.join(cdir, "*-*")):
+            if os.path.isdir(jd):
+                st = colab_summarize(jd, 0)
+                if st.get("running"):
+                    die(f"Colab 节点正在运行作业 {st['id']}", 99)
+                if st.get("end") and time.time() - st["end"] > KEEP:
+                    shutil.rmtree(jd, ignore_errors=True)
+        rid = time.strftime("%y%m%d-%H%M%S", time.gmtime()) + "-" + os.urandom(2).hex()[:3]
+        jdir = os.path.join(cdir, rid)
+        os.makedirs(jdir, exist_ok=True)
+        scfg = (m.get("slots") or {}).get(REQ.get("slot") or "c0") or {"cpus": "0-7", "mem": "48GiB", "dir": "/content/cf/c0"}
+        workdir = os.path.expanduser(scfg.get("dir") or "/content/cf/c0")
+        deps_cache = os.path.expanduser(m.get("deps_cache") or "/content/deps/cache")
+        os.makedirs(deps_cache, exist_ok=True)
+        tree = prepare_worktree(workdir, project, mirror, sha, REQ.get("clean", False), deps_cache, "colab-24.04")
+        argv = REQ["argv"]
+        cmd_str = argv[0] if len(argv) == 1 else shlex.join(argv)
+        timeout_s = int(REQ["timeout"])
+        start_ts = int(time.time())
+        cpus_spec = scfg.get("cpus") or "0-7"
+        threads_n = len(cpu_list(cpus_spec)) or 8
+        mem_s = scfg.get("mem") or "48GiB"
+        env = {
+            **os.environ, "PATH": PATH_DEFAULT, "PYTHONDONTWRITEBYTECODE": "1",
+            "TMPDIR": os.path.join(tree, ".build", "tmp"),
+            "CF_JOB": rid, "CF_MACHINE": REQ["machine"], "CF_SLOT": "c0",
+            "CF_CPUS": cpus_spec, "CF_THREADS": str(threads_n), "CF_MEM_GB": "48",
+            "CF_PROJECT": project, "CF_COMMIT": sha, "CF_DEPS_CACHE": deps_cache,
+        }
+        if os.path.isfile(TOKEN_FILE):
+            env["GH_TOKEN"] = open(TOKEN_FILE).read().strip()
+        runner_py = (
+            "import json,os,signal,subprocess,sys,time\n"
+            f"jdir,tree,cmd,tmo={jdir!r},{tree!r},{cmd_str!r},{timeout_s}\n"
+            "lf=open(os.path.join(jdir,'log'),'wb')\n"
+            "p=subprocess.Popen(['bash','-c',cmd],cwd=tree,stdout=lf,stderr=subprocess.STDOUT,start_new_session=True)\n"
+            "t0=time.time(); reason='exit'; code=None\n"
+            "while True:\n"
+            "  rc=p.poll()\n"
+            "  if rc is not None: code=rc; break\n"
+            "  if os.path.exists(os.path.join(jdir,'cancel')): reason='cancelled'; code=143; break\n"
+            "  if time.time()-t0>=tmo: reason='timeout'; code=124; break\n"
+            "  time.sleep(1)\n"
+            "if p.poll() is None:\n"
+            "  try: os.killpg(p.pid, signal.SIGTERM)\n"
+            "  except OSError: pass\n"
+            "  time.sleep(2)\n"
+            "  try: os.killpg(p.pid, signal.SIGKILL)\n"
+            "  except OSError: pass\n"
+            "  p.wait()\n"
+            "lf.close()\n"
+            "tmp=os.path.join(jdir,'exit.json.tmp')\n"
+            "json.dump({'code':int(code),'reason':reason,'end':int(time.time())},open(tmp,'w'))\n"
+            "os.replace(tmp,os.path.join(jdir,'exit.json'))\n"
+        )
+        sup = subprocess.Popen([sys.executable, "-c", runner_py], env=env,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               start_new_session=True)
+        meta = {"id": rid, "pgid": sup.pid, "machine": REQ["machine"], "slot": "c0", "project": project,
+                "commit": sha, "cmd": cmd_str, "who": REQ["who"], "start": start_ts, "timeout": timeout_s,
+                "cpus": cpus_spec, "threads": threads_n, "mem": mem_s}
+        jdump(os.path.join(jdir, "meta.json"), meta, mode=0o600)
+    print(json.dumps({"id": rid, "slot": "c0", "cpus": cpus_spec, "threads": threads_n, "mem": mem_s, "gpu": ""}))
+
+def colab_find(rid):
+    jdir = os.path.join(colab_dir(), rid)
+    if not os.path.isfile(os.path.join(jdir, "meta.json")):
+        die(f"Colab 节点上没有作业 {rid}", 1)
+    return jdir
+
+def colab_op_wait():
+    jdir = colab_find(REQ["id"])
+    while True:
+        d = colab_summarize(jdir, 40)
+        if not d.get("running"):
+            print("CF-END " + json.dumps(d, ensure_ascii=False), flush=True)
+            return
+        time.sleep(3)
+
+def colab_op_cancel():
+    jdir = colab_find(REQ["id"])
+    open(os.path.join(jdir, "cancel"), "w").close()
+    t0 = time.time()
+    while time.time() - t0 < 15:
+        d = colab_summarize(jdir, 40)
+        if not d.get("running"):
+            print("CF-END " + json.dumps(d, ensure_ascii=False), flush=True)
+            return
+        time.sleep(1)
+    meta = jload(os.path.join(jdir, "meta.json")) or {}
+    if meta.get("pgid"):
+        try:
+            os.killpg(int(meta["pgid"]), signal.SIGKILL)
+        except OSError:
+            pass
+    jdump(os.path.join(jdir, "exit.json"), {"code": 143, "reason": "cancelled", "end": int(time.time())})
+    print("CF-END " + json.dumps(colab_summarize(jdir, 40), ensure_ascii=False), flush=True)
+
+def colab_op_log():
+    jdir = colab_find(REQ["id"])
+    for l in colab_summarize(jdir, int(REQ.get("n") or 100)).get("tail") or []:
+        print(l)
+
+def colab_op_ls():
+    jobs = []
+    if os.path.isdir(colab_dir()):
+        for jd in glob.glob(os.path.join(colab_dir(), "*-*")):
+            if os.path.isfile(os.path.join(jd, "meta.json")):
+                d = colab_summarize(jd, 5)
+                d.pop("tail", None)
+                jobs.append(d)
+    jobs.sort(key=lambda x: x.get("id") or "", reverse=True)
+    print(json.dumps({"machine": REQ["machine"], "jobs": jobs, "alerts": read_alerts(REQ["machine"])}, ensure_ascii=False))
+
+if (REQ.get("mconf") or {}).get("colab"):
+    {"mirror": op_mirror, "start": colab_op_start, "wait": colab_op_wait,
+     "cancel": colab_op_cancel, "log": colab_op_log, "ls": colab_op_ls}[REQ["op"]]()
+else:
+    {"mirror": op_mirror, "start": op_start, "wait": op_wait, "cancel": op_cancel, "log": op_log, "ls": op_ls}[REQ["op"]]()
+'''
+
+
+def die(text):
+    raise SystemExit(f"flow: {text}")
+
+
+def note(text):
+    print(f"[flow] {text}", file=sys.stderr, flush=True)
+
+
+def machine_conf(name):
+    m = CONF["machines"].get(name)
+    if not m:
+        die(f"machines.json 里没有机器 {name}（有 {'、'.join(CONF['machines'])}）")
+    return m
+
+
+def colab_active():
+    path = os.path.expanduser("~/.config/colab-cli/sessions.json")
+    try:
+        data = json.load(open(path))
+        return set(data.keys()) if isinstance(data, dict) else set()
+    except (OSError, ValueError):
+        return set()
+
+
+def ensure_ephemeral(name):
+    m = machine_conf(name)
+    if not m.get("ephemeral"):
+        return
+    host = route(name)
+    ssh_cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=60", "-o", "ServerAliveInterval=15",
+               "-o", "ServerAliveCountMax=4"]
+    check = subprocess.run(
+        [*ssh_cmd, host, "test -x /opt/tools/bin/rustc && echo READY"],
+        capture_output=True, text=True, timeout=180,
+    )
+    if check.returncode == 0 and "READY" in check.stdout:
+        return
+    note(f"初始化临时节点 {name}（安装基础工具链与 Rust 1.95）")
+    boot_rel = os.path.join(ROOT, m.get("bootstrap") or "pool-container/bootstrap-colab.sh")
+    if not os.path.isfile(boot_rel):
+        boot_rel = os.path.join(ROOT, "container", "bootstrap-colab.sh")
+    script = open(boot_rel).read()
+    last_out = ""
+    for attempt in range(3):
+        r = subprocess.run([*ssh_cmd, host, "bash -s"], input=script, capture_output=True, text=True, timeout=900)
+        if r.returncode == 0:
+            return
+        last_out = (r.stderr or r.stdout or "")
+        if attempt < 2:
+            time.sleep(3)
+    die(f"初始化 {name} 失败：{last_out.strip()[-400:]}")
+
+
+def is_pool_machine(name, c, include_inactive_colab=False):
+    if c.get("launcher") and c.get("launcher") != LAUNCHER:
+        return False
+    if c.get("colab"):
+        return True if include_inactive_colab else (name in colab_active())
+    return bool(c.get("pool") or c.get("runtime") == "docker" or
+                any(s.get("container") for s in (c.get("slots") or {}).values()))
+
+
+def local(name):
+    return machine_conf(name).get("host") == os.uname().nodename
+
+
+def route(name):
+    r = machine_conf(name).get("ssh")
+    return r.get(LAUNCHER, name) if isinstance(r, dict) else r or name
+
+
+def remote_call(name, req, capture=True, timeout=None):
+    payload = base64.b64encode(json.dumps({**req, "machine": name}).encode()).decode()
+    boot = f"import base64,json,sys; REQ=json.loads(base64.b64decode({payload!r})); exec(sys.stdin.read())"
+    if local(name):
+        cmd = [sys.executable, "-c", boot]
+    else:
+        cmd = [*SSH, route(name), f"python3 -c {shlex.quote(boot)}"]
+    try:
+        r = subprocess.run(cmd, input=REMOTE_PY, text=True,
+                           stdout=subprocess.PIPE if capture else None, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 255, ""
+    return r.returncode, r.stdout or ""
+
+
+def who():
+    return os.environ.get("CF_WHO") or f"{getpass.getuser()}@{os.uname().nodename}"
+
+
+def git(*args, cwd=None, timeout=120):
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    if r.returncode:
+        die(f"git {' '.join(args[:3])}：{r.stderr.strip()[-300:]}")
+    return r.stdout.strip()
+
+
+def resolve(a, repo):
+    here = os.getcwd()
+    if a.here:
+        sha = git("rev-parse", "--verify", "HEAD^{commit}", cwd=here)
+        if git("--no-optional-locks", "status", "--porcelain", "--untracked-files=no", cwd=here):
+            note("工作区有没提交的改动，作业跑的是 HEAD，不带这些改动")
+        return sha, True
+    rev = a.commit or "main"
+    if SHA.fullmatch(rev):
+        return rev, False
+    out = git("ls-remote", repo, rev, f"refs/heads/{rev}", f"refs/tags/{rev}")
+    refs = {ref: sha for sha, ref in (line.split("\t") for line in out.splitlines() if "\t" in line)}
+    for name in (f"refs/heads/{rev}", f"refs/tags/{rev}^{{}}", f"refs/tags/{rev}", rev):
+        if name in refs:
+            return refs[name], False
+    r = subprocess.run(["git", "rev-parse", "--verify", "-q", rev + "^{commit}"],
+                       cwd=here, capture_output=True, text=True)
+    if r.returncode == 0:
+        return r.stdout.strip(), True
+    die(f"{repo} 上没有 {rev}，当前目录的仓库也解析不了它")
+
+
+def push_from_local_mirror(machine, project, repo, sha):
+    local_mirror = os.path.expanduser(f"~/curryflow/mirror/{project}.git")
+    os.makedirs(os.path.dirname(local_mirror), exist_ok=True)
+    with open(local_mirror + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not os.path.isdir(local_mirror):
+            git("init", "-q", "--bare", local_mirror)
+        r = subprocess.run(["git", "-C", local_mirror, "cat-file", "-e", sha + "^{commit}"], capture_output=True)
+        if r.returncode != 0:
+            rf = subprocess.run(["git", "-C", local_mirror, "fetch", "-q", "--no-tags", repo, sha],
+                                capture_output=True, text=True, timeout=300)
+            if rf.returncode != 0:
+                git("-C", local_mirror, "fetch", "-q", "--no-tags", "--prune", repo, "+refs/heads/*:refs/gh/*",
+                    timeout=300)
+    code, out = remote_call(machine, {"op": "mirror", "project": project}, timeout=60)
+    if code:
+        die(f"{machine} 上建不了 {project} 的镜像")
+    mirror = out.strip()
+    url = mirror if local(machine) else f"{route(machine)}:{mirror}"
+    env = {**os.environ, "GIT_SSH_COMMAND": shlex.join(SSH)}
+    r = subprocess.run(["git", "-C", local_mirror, "push", "-q", "-f", url, f"{sha}:refs/cf/job/{sha}"],
+                       env=env, capture_output=True, text=True, timeout=1800)
+    if r.returncode:
+        die(f"提交推不到 {machine} 的镜像：{r.stderr.strip()[-300:]}")
+
+
+def push(machine, project, sha):
+    code, out = remote_call(machine, {"op": "mirror", "project": project}, timeout=60)
+    if code:
+        die(f"{machine} 上建不了 {project} 的镜像")
+    mirror = out.strip()
+    url = mirror if local(machine) else f"{route(machine)}:{mirror}"
+    env = {**os.environ, "GIT_SSH_COMMAND": shlex.join(SSH)}
+    r = subprocess.run(["git", "push", "-q", "-f", url, f"{sha}:refs/cf/job/{sha}"],
+                       env=env, capture_output=True, text=True, timeout=1800)
+    if r.returncode:
+        die(f"提交推不到 {machine} 的镜像：{r.stderr.strip()[-300:]}")
+
+
+def show(d):
+    for line in d.get("tail") or []:
+        print(line)
+    res_tag = f"{d['machine']}/{d.get('slot', '-')}"
+    if d.get("cpus"):
+        res_tag += f" (cpus={d['cpus']})"
+    print(f"[flow] {d['machine']}:{d['id']} {VERDICT.get(d.get('reason'), d.get('reason'))}：退出码 {d.get('code')}，"
+          f"{span(d.get('secs') or 0)}，{res_tag}" + (f"；{d['note']}" if d.get("note") else "")
+          + (f"；最后一行：{d['last']}" if d.get("last") else ""))
+    print(f"[flow] 查看日志：flow log {d['machine']}:{d['id']} -n 200")
+    sys.stdout.flush()
+
+
+def alert_text(al):
+    return f"告警 {al.get('machine', '')} {al.get('what', '')}：{al.get('text', '')}"
+
+
+def follow(machine, rid, op="wait"):
+    m = machine_conf(machine)
+    while True:
+        payload = base64.b64encode(json.dumps({"op": op, "machine": machine, "id": rid, "mconf": m}).encode()).decode()
+        boot = f"import base64,json,sys; REQ=json.loads(base64.b64decode({payload!r})); exec(sys.stdin.read())"
+        cmd = [sys.executable, "-c", boot] if local(machine) else [*SSH, route(machine), f"python3 -c {shlex.quote(boot)}"]
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        p.stdin.write(REMOTE_PY)
+        p.stdin.close()
+        try:
+            for line in p.stdout:
+                if line.startswith("CF-ALERT "):
+                    note(alert_text({**json.loads(line[9:]), "machine": machine}))
+                elif line.startswith("CF-END "):
+                    p.wait()
+                    return json.loads(line[7:])
+        except KeyboardInterrupt:
+            p.kill()
+            note(f"已断开等待；容器仍在后台运行：flow wait {machine}:{rid} 接着等，flow cancel {machine}:{rid} 结束")
+            sys.exit(130)
+        rc = p.wait()
+        if rc != 255:
+            die(f"{machine} 上的 Docker 作业 {rid} 未返回结论（退出码 {rc}）")
+        note(f"和 {machine} 的连接断了，{RETRY} 秒后重连（容器运行不受影响）")
+        time.sleep(RETRY)
+
+
+def code_of(d):
+    c = d.get("code")
+    return c if isinstance(c, int) and 0 <= c <= 255 else 1
+
+
+def pool_machines(include_inactive_colab=False):
+    return [
+        m for m, c in CONF["machines"].items()
+        if is_pool_machine(m, c, include_inactive_colab=include_inactive_colab)
+    ]
+
+
+def target(text):
+    if ":" in text:
+        machine, rid = text.split(":", 1)
+        machine_conf(machine)
+        return machine, rid
+    for machine, out in listing(pool_machines()):
+        if any(j["id"] == text for j in (out or {}).get("jobs", [])):
+            return machine, text
+    die(f"哪台机器上都没有作业 {text}")
+
+
+def cmd_run(a):
+    if not a.command:
+        die("-- 后面要有命令")
+    m = machine_conf(a.machine)
+    if not is_pool_machine(a.machine, m, include_inactive_colab=True):
+        die(f"{a.machine} 不是可调度机器池节点（可选：{'、'.join(pool_machines(True))}）")
+    project = CONF.get("projects", {}).get(a.project) or die(
+        f"machines.json 里没有项目 {a.project}（有 {'、'.join(CONF.get('projects', {}))}）")
+    if not 0 < a.timeout <= TIMEOUT_MAX:
+        die(f"--timeout 要在 1 到 {TIMEOUT_MAX} 秒之间")
+    sha, mine = resolve(a, project["repo"])
+    ensure_ephemeral(a.machine)
+    if mine:
+        push(a.machine, a.project, sha)
+    elif m.get("push_from_launcher"):
+        push_from_local_mirror(a.machine, a.project, project["repo"], sha)
+    req = {
+        "op": "start",
+        "mconf": m,
+        "slot": a.slot,
+        "threads": a.threads,
+        "cpus": a.cpus,
+        "mem": a.mem,
+        "gpu": a.gpu,
+        "platform": a.platform,
+        "project": a.project,
+        "commit": sha,
+        "repo": project["repo"],
+        "argv": a.command,
+        "timeout": a.timeout,
+        "clean": a.clean,
+        "who": who(),
+    }
+    code, out = remote_call(a.machine, req, timeout=600)
+    if code:
+        die(f"{a.machine} 上启动 Docker 作业失败")
+    started = json.loads(out)
+    rid = started["id"]
+    if a.no_wait:
+        print(f"{a.machine}:{rid}")
+        return 0
+    cmd_disp = req["argv"][0] if len(a.command) == 1 else shlex.join(a.command)
+    gpu_disp = f", gpu={started['gpu']}" if started.get("gpu") else ""
+    note(f"{a.machine}:{rid} {a.project}@{sha[:12]} [{started['slot']} · cpus={started['cpus']} ({started['threads']}T) · mem={started['mem']}{gpu_disp}]：{cmd_disp}")
+    d = follow(a.machine, rid, "wait")
+    show(d)
+    return code_of(d)
+
+
+def cmd_wait(a):
+    machine, rid = target(a.id)
+    d = follow(machine, rid, "wait")
+    show(d)
+    return code_of(d)
+
+
+def cmd_cancel(a):
+    machine, rid = target(a.id)
+    d = follow(machine, rid, "cancel")
+    show(d)
+    return 0
+
+
+def cmd_log(a):
+    machine, rid = target(a.id)
+    code, _ = remote_call(machine, {"op": "log", "id": rid, "n": a.n, "mconf": machine_conf(machine)}, capture=False, timeout=90)
+    return code
+
+
+def listing(machines):
+    def one(name):
+        code, out = remote_call(name, {"op": "ls", "mconf": machine_conf(name)}, timeout=60)
+        try:
+            return name, json.loads(out) if code == 0 else None
+        except ValueError:
+            return name, None
+    with concurrent.futures.ThreadPoolExecutor(len(machines) or 1) as ex:
+        return list(ex.map(one, machines))
+
+
+def width(text):
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def table(title, cols, rows):
+    print(f"{title}（{len(rows)}）")
+    if not rows:
+        return
+    rows = [[str(c) for c in r] for r in [cols] + rows]
+    w = [max(width(r[i]) for r in rows) for i in range(len(cols))]
+    for r in rows:
+        print("  " + "  ".join(c + " " * (w[i] - width(c)) for i, c in enumerate(r)).rstrip())
+
+
+def span(seconds):
+    s = max(0, int(seconds))
+    return f"{s} 秒" if s < 120 else f"{s // 60} 分" if s < 7200 else f"{s / 3600:.1f} 小时"
+
+
+def cut(text, n):
+    text = str(text or "")
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
+def cmd_ls(a):
+    machines = a.machine or pool_machines()
+    res = listing(machines)
+    t = time.time()
+    run, done, alerts, gone = [], [], [], []
+    for machine, out in res:
+        if out is None:
+            gone.append(machine)
+            continue
+        alerts += [{**al, "machine": machine} for al in out["alerts"]]
+        for j in out["jobs"]:
+            (run if "reason" not in j else done).append(j)
+    if a.json:
+        print(json.dumps({"running": run, "done": done, "alerts": alerts, "unreachable": gone},
+                         ensure_ascii=False, indent=1))
+        return 0
+    if gone:
+        print(f"连不上：{'、'.join(gone)}")
+    for al in alerts:
+        print(alert_text(al))
+    table("在跑", ["id", "机器/槽位", "核 (线程)", "内存", "谁", "项目", "命令", "已跑", "最后一行"],
+          [[f"{j['machine']}:{j['id']}", f"{j['machine']}/{j.get('slot', '-')}",
+            f"{j.get('cpus', '-')} ({j.get('threads', 0)}T)", j.get("mem") or "-",
+            j.get("who"), j.get("project"), cut(j.get("cmd"), 42),
+            span(t - (j.get("start") or t)), cut(j.get("last"), 46)]
+           for j in sorted(run, key=lambda j: j.get("id") or "")])
+    done.sort(key=lambda j: j.get("end") or 0, reverse=True)
+    table("最近结束", ["id", "结论", "退出码", "用时", "机器/槽位", "核", "项目", "命令", "最后一行"],
+          [[f"{j['machine']}:{j['id']}", VERDICT.get(j["reason"], j["reason"]), j.get("code"),
+            span(j.get("secs") or 0), f"{j['machine']}/{j.get('slot', '-')}", cut(j.get("cpus"), 18),
+            j.get("project"), cut(j.get("cmd"), 36), cut(j.get("last"), 52)]
+           for j in done[:a.n]])
+    return 0
+
+
+def main():
+    argv = sys.argv[1:]
+    command = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, command = argv[:i], argv[i + 1:]
+    ap = argparse.ArgumentParser(prog="flow", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run")
+    r.add_argument("--machine", required=True)
+    r.add_argument("--slot", help="预设槽位名；省略时按 --threads/--mem 从机器授权核池动态切核")
+    cg = r.add_mutually_exclusive_group()
+    cg.add_argument("--threads", type=int, help="从授权核池按 NUMA/CCD 拓扑分配的逻辑核数")
+    cg.add_argument("--cpus", help="指定授权核池内的具体核集（如 0-7,128-135）")
+    r.add_argument("--mem", help="容器内存上限（如 64GiB）")
+    r.add_argument("--gpu", help="容器挂载的 GPU 编号（如 0 或 none）")
+    r.add_argument("--platform", help="Docker 容器架构（如 linux/arm64 或 linux/amd64）")
+    r.add_argument("--project", required=True)
+    g = r.add_mutually_exclusive_group()
+    g.add_argument("--commit")
+    g.add_argument("--here", action="store_true")
+    r.add_argument("--timeout", type=int, default=14400, help="秒，默认 4 小时")
+    r.add_argument("--clean", action="store_true", help="跑之前清空工作树的 .build/")
+    r.add_argument("--no-wait", action="store_true")
+    for name in ("wait", "attach", "cancel"):
+        sub.add_parser(name).add_argument("id")
+    lg = sub.add_parser("log")
+    lg.add_argument("id")
+    lg.add_argument("-n", type=int, default=100)
+    ls = sub.add_parser("ls")
+    ls.add_argument("--machine", action="append")
+    ls.add_argument("-n", type=int, default=10, help="列多少个最近结束的")
+    ls.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    a.command = command
+    return {"run": cmd_run, "wait": cmd_wait, "attach": cmd_wait, "cancel": cmd_cancel, "log": cmd_log,
+            "ls": cmd_ls}[a.cmd](a)
+
+
+CONF = json.load(open(os.path.join(ROOT, "machines.json")))
+LAUNCHER = next((k for k, v in CONF["machines"].items() if v.get("host") == os.uname().nodename), None)
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,70 @@
+#!/bin/sh
+# The pool's beat on a Mac monitor node: a launchd daemon run as this user every minute, matching the cron line on Linux.
+#
+# usage: mac-agents install NAME    write and start com.curryflow.beat for machine NAME
+#        mac-agents remove          stop and delete it
+#        mac-agents status          whether beat is loaded
+set -e
+here=$(cd "$(dirname "$0")" && pwd)
+dir=/Library/LaunchDaemons
+user=$(id -un)
+group=$(id -gn)
+label="com.curryflow.beat"
+sudoers=/etc/sudoers.d/curryflow
+
+plist() {  # LABEL ERR KEY ARG...
+    lbl=$1 err=$2 key=$3
+    shift 3
+    {
+        printf '<?xml version="1.0" encoding="UTF-8"?>\n'
+        printf '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        printf '<plist version="1.0"><dict>\n'
+        printf '  <key>Label</key><string>%s</string>\n' "$lbl"
+        printf '  <key>UserName</key><string>%s</string>\n' "$user"
+        printf '  <key>GroupName</key><string>%s</string>\n' "$group"
+        printf '  <key>EnvironmentVariables</key><dict>\n'
+        printf '    <key>HOME</key><string>%s</string>\n' "$HOME"
+        printf '    <key>USER</key><string>%s</string>\n' "$user"
+        printf '    <key>LOGNAME</key><string>%s</string>\n' "$user"
+        printf '    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>\n'
+        printf '  </dict>\n'
+        printf '  <key>ProgramArguments</key><array>\n    <string>/usr/bin/python3</string>\n'
+        for a in "$@"; do printf '    <string>%s</string>\n' "$a"; done
+        printf '  </array>\n'
+        printf '  <key>WorkingDirectory</key><string>%s</string>\n' "$here"
+        printf '  <key>RunAtLoad</key><true/>\n  %s\n' "$key"
+        printf '  <key>StandardOutPath</key><string>/dev/null</string>\n'
+        printf '  <key>StandardErrorPath</key><string>%s</string>\n' "$err"
+        printf '</dict></plist>\n'
+    } > "$tmp/$lbl.plist"
+}
+
+case ${1:-} in
+install)
+    name=${2:?usage: mac-agents install NAME}
+    grep -q "\"$name\"" "$here/machines.json" || { echo "machines.json has no machine $name" >&2; exit 1; }
+    mkdir -p "$HOME/curryflow/exec/$name"
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    plist "$label" /dev/null '<key>StartInterval</key><integer>60</integer>' "$here/beat" --machine "$name"
+    sudo launchctl bootout system/com.curryflow.executor 2>/dev/null || true
+    sudo rm -f "$dir/com.curryflow.executor.plist" "$sudoers"
+    sudo launchctl bootout "system/$label" 2>/dev/null || true
+    sudo install -m 644 -o root -g wheel "$tmp/$label.plist" "$dir/$label.plist"
+    sudo launchctl bootstrap system "$dir/$label.plist"
+    echo "installed: $label (machine $name, user $user)"
+    ;;
+remove)
+    sudo launchctl bootout "system/$label" 2>/dev/null || true
+    sudo rm -f "$dir/$label.plist" "$sudoers"
+    echo "removed: $label"
+    ;;
+status)
+    state=$(launchctl print "system/$label" 2>/dev/null | sed -n 's/^[[:space:]]*state = //p' | head -1)
+    echo "$label: ${state:-not loaded}"
+    ;;
+*)
+    sed -n 2,6p "$0" >&2
+    exit 2
+    ;;
+esac
