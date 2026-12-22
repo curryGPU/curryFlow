@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# curryFlow self-check acceptance gate:
+#   ./ci/accept                run all stages (style + syntax + privacy)
+#   ./ci/accept --list         list stages
+#   ./ci/accept --stage NAME   run a single stage
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+STAGES=(style syntax privacy)
+
+usage() {
+  echo "Usage: $0 [--list] [--stage style|syntax|privacy]"
+}
+
+run_style() {
+  echo "== [style] publish-docs --check =="
+  ./tools/publish-docs --check
+}
+
+run_syntax() {
+  echo "== [syntax] bash -n & python3 syntax check =="
+  local sh_files=(
+    ci/accept
+    bin/planpub
+    templates/pool/mac-agents
+    templates/pool/container/bootstrap-colab.sh
+    templates/pool/container/make-image.sh
+    templates/pool/container/make-tools.sh
+    site/dsh/run.sh
+    site/test/push/api.sh
+    site/test/push/run.sh
+    site/test/push/startup.sh
+  )
+  for f in "${sh_files[@]}"; do
+    bash -n "$f"
+  done
+
+  local py_files=(
+    templates/ci/accept
+    tools/publish-docs
+    templates/project/publish-docs
+    templates/pool/flow
+    templates/pool/beat
+    templates/pool/status
+    site/chat/node.py
+    site/chat/server.py
+    site/dsh/bridge.py
+    site/server/gen_catalog.py
+    site/server/notify
+    site/server/push.py
+    site/server/server.py
+    site/test/chat/e2e.py
+    site/test/push/fake_service.py
+    site/test/push/fake_sub.py
+    site/test/push/faults.py
+    site/test/push/mock_nginx.py
+    site/test/push/relay.py
+    site/test/push/vapid_probe.py
+    site/test/push/vectors_vs_rfc.py
+  )
+  python3 -B -c '
+import ast, pathlib, sys
+for p in sys.argv[1:]:
+    ast.parse(pathlib.Path(p).read_text(encoding="utf-8"), filename=p)
+print(f"Parsed {len(sys.argv)-1} Python files cleanly.")
+' "${py_files[@]}"
+}
+
+run_privacy() {
+  echo "== [privacy] scanning for personal paths, private tokens, or non-loopback IPs =="
+  python3 -B -c '
+import pathlib, re, sys
+root = pathlib.Path(".")
+bad_patterns = [
+    ("personal_path", re.compile(r"/Users/[A-Za-z0-9_.-]+|/home/(?!YOUR_USER\b|curry-site\b)[A-Za-z0-9_.-]+")),
+    ("private_key_or_token", re.compile(r"BEGIN (?:RSA|OPENSSH|EC|PRIVATE) KEY|ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}")),
+    ("non_loopback_ipv4", re.compile(r"\b(?!127\.0\.0\.1\b)(?!0\.0\.0\.0\b)(?!255\.)(?!131\.0\.0\.0\b)(?:[1-9]\d{0,2}\.){3}\d{1,3}\b")),
+]
+errs = []
+for p in sorted(root.rglob("*")):
+    if ".git" in p.parts or ".build" in p.parts or p.is_dir():
+        continue
+    if p.suffix in (".png", ".jpg", ".ico", ".webp") or p == pathlib.Path("ci/accept"):
+        continue
+    for ln_no, ln in enumerate(p.read_text(errors="ignore").splitlines(), 1):
+        for kind, rx in bad_patterns:
+            m = rx.search(ln)
+            if m:
+                errs.append(f"{p}:{ln_no} [{kind}]")
+if errs:
+    print("Privacy check FAILED:", *errs, sep="\n  ", file=sys.stderr)
+    sys.exit(1)
+print("Privacy scan clean (0 findings).")
+'
+}
+
+if [ "${1:-}" = "--list" ]; then
+  printf '%s\n' "${STAGES[@]}"
+  exit 0
+fi
+
+TARGET=""
+if [ "${1:-}" = "--stage" ]; then
+  TARGET="${2:-}"
+  [ -n "$TARGET" ] || { usage >&2; exit 2; }
+elif [ $# -gt 0 ]; then
+  usage >&2; exit 2
+fi
+
+for s in "${STAGES[@]}"; do
+  [ -z "$TARGET" ] || [ "$TARGET" = "$s" ] || continue
+  "run_$s"
+done
+
+echo "ci/accept: ALL PASSED"

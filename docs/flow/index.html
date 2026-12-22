@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>curryFlow 开发流程与纯 Docker 调度方案</title>
+<meta name="cp-title" content="curryFlow 开发流程与纯 Docker 调度方案">
+<meta name="cp-say" content="多机开发流程、无 executor 纯 Docker 拓扑调度与 curryPlan 同源文档的开源基础设施（MIT）：进程内执行归各软件自治，整机层由 flow 经 SSH+flock 按 NUMA/L3/物理核动态切分 cpuset 起一次性容器，beat 每分钟上报心跳与告警，项目内只留 ci/accept 分阶段验收与 docs/ 同源页面">
+<meta name="cp-kind" content="方案">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<meta name="theme-color" content="#2747B0">
+<link rel="stylesheet" href="/kit.css">
+<link rel="stylesheet" href="/ui.css">
+<style>
+.card .t { margin-top: 6px; }
+.t.nw td:first-child { white-space: nowrap; }
+.scroll > table.t { min-width: 580px; }
+.card > p:not(.say):not(.next) { margin: 4px 0 0; font-size: 13px; color: var(--ink-2); }
+code { font-family: var(--mono); font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <a class="back" href="/">← 全部</a>
+  <div class="top"><h1>curryFlow 开发流程与纯 Docker 调度方案</h1><span class="sub">curryGPU/curryFlow · 纯 Docker 授权池 · 分阶段验收 · curryPlan 同源发布</span></div>
+  <nav class="jump">
+    <a href="#layers">四层职责</a>
+    <a href="#docker">纯 Docker 调度</a>
+    <a href="#storage">存储与配置</a>
+    <a href="#ci">验收与发版</a>
+  </nav>
+</header>
+<p class="oneline" data-c="say">多机开发流程、无 executor 纯 Docker 拓扑调度与 curryPlan 同源文档的开源基础设施（MIT）：进程内执行归各软件自治，整机层由 flow 经 SSH+flock 按 NUMA/L3/物理核动态切分 cpuset 起一次性容器，beat 每分钟上报心跳与告警，项目内只留 ci/accept 分阶段验收与 docs/ 同源页面</p>
+
+<section class="sec" id="layers">
+  <h2>四层职责与总体架构 <small>进程内执行与整机容器调度彻底解耦</small></h2>
+  <div class="wall">
+    <div class="card wide" id="flow-kpi" data-c="flow-kpi">
+      <div class="metrics">
+        <div class="metric"><b>0 行远端 executor</b><span>目标机 dockerd 即唯一执行底座；SSH + flock 原子切核起一次性容器</span></div>
+        <div class="metric"><b>软件执行自治</b><span>各软件在容器 cpuset 内自主管理线程池，零跨进程租约或全局守护进程</span></div>
+        <div class="metric"><b>NUMA → L3 → 物理核</b><span>超线程兄弟核绑定同一容器，杜绝不同作业共享同一物理核或跨缓存域抖动</span></div>
+        <div class="metric"><b>1 min / 10 min</b><span>每分钟心跳告警与 docs/*.html 同源发布；每 10 分钟快进主目录 main</span></div>
+      </div>
+    </div>
+
+    <div class="card wide scroll" id="layer-map" data-c="layer-map">
+      <table class="t nw">
+        <tr><th>模块</th><th>代码与入口</th><th>核心职责</th></tr>
+        <tr><td><code>curryFlow</code> <span class="badge acc">开源底座</span></td><td><code>SKILL.md</code>、<code>curryplan.md</code>、<code>templates/</code></td><td>引导新项目（<code>beat --probe</code> 拓扑探测）、多机协调规矩、标准容器镜像与 HTML 排版校验</td></tr>
+        <tr><td><code>ci/</code> + <code>docs/</code> <span class="badge ok">项目内</span></td><td><code>ci/accept</code>、<code>docs/pages.json</code>、<code>tools/publish-docs</code></td><td>分阶段验收（0 通过 / 77 跳过，<code>--plan</code> 按改动文件分级）；设计页与待办页同源校验</td></tr>
+        <tr><td><code>machines</code> <span class="badge ok">机器池</span></td><td><code>machines.json</code>、<code>flow</code>、<code>beat</code>、<code>status</code>、<code>pool-container/</code></td><td>声明各机授权池配额、经 SSH 动态切核起停作业容器、采集每分钟心跳与内存/换页告警</td></tr>
+        <tr><td><code>curryPlan</code> <span class="badge acc">文档与监控</span></td><td><code>site/{shell,server,chat}</code>、<code>bin/planpub</code></td><td>自动同步各仓 <code>docs/*.html</code>、聚合心跳生成 <code>/curryplan/machines/</code>、页面批注与通知</td></tr>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="sec" id="docker">
+  <h2>无 Executor 纯 Docker 拓扑调度 <small>Linux · macOS VZ · Colab 统一生命周期</small></h2>
+  <div class="wall">
+    <div class="card wide" id="flow-arch-dg" data-c="flow-arch-dg">
+      <h3>flow → SSH flock 拓扑分配 → 每次作业独立容器</h3>
+      <p class="say">所有隔离、日志、超时与整棵进程树清理全部收归内核 cgroup v2 与原生 Docker CLI，不再维护常驻共享容器或自定义 subreaper。</p>
+      <svg class="dg" viewBox="0 0 900 280" role="img" aria-label="curryFlow 纯 Docker 调度流转图">
+        <rect class="box hl" x="20" y="16" width="860" height="52" rx="8"/>
+        <text class="t" x="38" y="38">发起端 flow（run / wait / log / cancel / ls）</text>
+        <text class="s" x="38" y="56">解析 GitHub 提交或将本地 --here HEAD 直推目标机裸镜像 ~/curryflow/mirror/&lt;project&gt;.git</text>
+
+        <rect class="box ref" x="20" y="94" width="860" height="60" rx="8"/>
+        <text class="t" x="38" y="118">目标宿主机原子分配器（SSH 内联 Python + flock ~/curryflow/docker.lock）</text>
+        <text class="s" x="38" y="140">查询在跑 curryflow=1 容器已占 CpusetCpus / Memory / GPU · 按 NUMA→L3→SMT 切出空闲核集与空闲增量工作树 w0..wN</text>
+
+        <rect class="box" x="20" y="182" width="270" height="82" rx="8"/>
+        <text class="t" x="155" y="208" text-anchor="middle">Linux Docker 节点</text>
+        <text class="s" x="155" y="228" text-anchor="middle">docker run -d --init</text>
+        <text class="s" x="155" y="248" text-anchor="middle">--cpuset-cpus / --cpuset-mems / --gpus</text>
+
+        <rect class="box hl" x="315" y="182" width="270" height="82" rx="8"/>
+        <text class="t" x="450" y="208" text-anchor="middle">macOS Colima VZ 节点</text>
+        <text class="s" x="450" y="228" text-anchor="middle">Virtualization.framework Linux VM</text>
+        <text class="s" x="450" y="248" text-anchor="middle">原生 linux/arm64 镜像与 --cpuset-cpus</text>
+
+        <rect class="box off" x="610" y="182" width="270" height="82" rx="8"/>
+        <text class="t" x="745" y="208" text-anchor="middle">Colab 临时容器节点</text>
+        <text class="s" x="745" y="228" text-anchor="middle">按需自动注入工具链</text>
+        <text class="s" x="745" y="248" text-anchor="middle">单租户 Ubuntu 24.04 免嵌套直跑</text>
+
+        <path class="w" d="M450 68 L450 94"/>
+        <path class="w" d="M155 154 L155 182"/>
+        <path class="w" d="M450 154 L450 182"/>
+        <path class="w" d="M745 154 L745 182"/>
+      </svg>
+    </div>
+
+    <div class="card wide scroll" id="cmd-map" data-c="cmd-map">
+      <h3>作业生命周期与底层 Docker 原语映射</h3>
+      <table class="t nw">
+        <tr><th>命令</th><th>参数示例</th><th>底层动作与保障</th></tr>
+        <tr><td><code>flow run</code></td><td><code>--machine &lt;M&gt; --threads 16 --mem 64GiB --project &lt;P&gt; --here -- &lt;CMD&gt;</code></td><td><code>flock</code> 下按拓扑切核、检出空闲工作树、挂载只读 <code>/etc/passwd</code> 与 <code>/opt/tools</code>，以 <code>timeout</code> 启动后台容器</td></tr>
+        <tr><td><code>flow wait</code></td><td><code>&lt;M&gt;:&lt;ID&gt;</code></td><td>流式推送该机内存/换页告警，轮询容器退出码与 OOM 状态；SSH 断开自动重连，不影响远端容器</td></tr>
+        <tr><td><code>flow log</code></td><td><code>&lt;M&gt;:&lt;ID&gt; -n 200</code></td><td>直连 <code>docker logs --tail</code>（单容器日志上限 256 MiB 自动轮转）</td></tr>
+        <tr><td><code>flow cancel</code></td><td><code>&lt;M&gt;:&lt;ID&gt;</code></td><td>标记取消并执行 <code>docker stop</code> / <code>docker kill</code>，内核 cgroup 原子回收全部子孙进程</td></tr>
+        <tr><td><code>flow ls</code></td><td><code>[--machine &lt;M&gt;] [--json]</code></td><td>并发读取各机 <code>label=curryflow=1</code> 容器（已退出容器保留 7 天备查后自动回收）</td></tr>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="sec" id="storage">
+  <h2>四类存储边界与授权池声明 <small>容器不存状态，派生物严格限入 .build/</small></h2>
+  <div class="wall">
+    <div class="card scroll" id="storage-rules" data-c="storage-rules">
+      <h3>宿主机四类目录约定</h3>
+      <table class="t nw">
+        <tr><th>类别</th><th>宿主机路径</th><th>容器挂载</th><th>上限与规矩</th></tr>
+        <tr><td>代码主目录</td><td><code>~/code/&lt;project&gt;</code></td><td>不挂载</td><td>仅给人查看；<code>beat</code> 每 10 分钟快进本地 <code>main</code></td></tr>
+        <tr><td>调度元数据</td><td><code>~/curryflow/</code></td><td>仅只读挂 passwd</td><td>含 <code>machines</code>、<code>mirror</code>、<code>meta</code>、<code>exec</code></td></tr>
+        <tr><td>依赖与工具</td><td><code>~/deps/{cache,tools}</code></td><td><code>cache</code> 读写 · <code>tools</code> 只读</td><td><code>deps.json</code> 按 sha256 校验落盘；装完即删压缩包</td></tr>
+        <tr><td>作业工作槽</td><td><code>&lt;work_root&gt;/w0..wN</code></td><td>单容器独占读写</td><td>保留 <code>.build/</code> 供增量构建；单槽超 50 GiB 按 LRU 清理</td></tr>
+      </table>
+    </div>
+
+    <div class="card scroll" id="pool-schema" data-c="pool-schema">
+      <h3><code>machines.json</code> 机器授权池字段</h3>
+      <table class="t nw">
+        <tr><th>字段</th><th>示例值</th><th>作用</th></tr>
+        <tr><td><code>pool.cpus</code></td><td><code>"0-63,128-191"</code></td><td>本机允许调度的逻辑核范围（严守共享机授权边界）</td></tr>
+        <tr><td><code>pool.mem</code></td><td><code>"256GiB"</code></td><td>所有在跑作业容器的 <code>--memory</code> 总和上限</td></tr>
+        <tr><td><code>pool.gpus</code></td><td><code>["0", "1"]</code></td><td>可按 <code>--gpu</code> 互斥分配给容器的显卡编号列表</td></tr>
+        <tr><td><code>pool.image</code></td><td><code>"curry-pool-24.04"</code></td><td>由 <code>templates/pool/container/make-image.sh</code> 构建的统一镜像</td></tr>
+        <tr><td><code>slots</code></td><td><code>{"s0": {"threads": 32, "mem": "128GiB"}}</code></td><td>可选命名预设槽位（兼容 <code>--slot s0</code> 与无槽位 <code>--threads</code> 混用）</td></tr>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="sec" id="ci">
+  <h2>分阶段验收、协调规矩与开源协议 <small>ci/accept · VERSION 发版 · MIT License</small></h2>
+  <div class="wall">
+    <div class="card wide scroll" id="ci-rules" data-c="ci-rules">
+      <table class="t nw">
+        <tr><th>环节</th><th>强制工程规矩</th></tr>
+        <tr><td>本地与远端分工</td><td>本地子代理只做代码阅读与单工作树修改（禁建多 worktree、禁起无超时阻塞进程）；编译、仿真、验收统一经 <code>flow run</code> 派往机器池容器</td></tr>
+        <tr><td><code>ci/accept</code> 验收</td><td>每阶段跑前跑后扫描工作区，<code>.build/</code> 以外新增或改动文件直接判失败；支持 <code>--plan &lt;files&gt;</code> 按风险分级挑选必跑阶段（0 通过 / 77 跳过）</td></tr>
+        <tr><td>版本号发版</td><td>发布件不跟日常提交走：升级 <code>VERSION</code> 并全阶段验收通过后，在容器内构建产物并校验 sha256，发布至 GitHub Release 供下游 <code>deps.json</code> 锁定</td></tr>
+        <tr><td><code>MIT</code> 协议</td><td>公开仓库 <code>github.com/curryGPU/curryFlow</code> 采用标准 <code>MIT License</code> 发布，支持任意学术与工业多机研发环境自由部署与二次开发</td></tr>
+      </table>
+    </div>
+  </div>
+</section>
+</div>
+<script src="/kit.js"></script>
+<script src="/ui.js"></script>
+</body>
+</html>

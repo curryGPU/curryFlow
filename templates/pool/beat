@@ -1,0 +1,697 @@
+#!/usr/bin/env python3
+"""One heartbeat of this machine, written to the curryPlan machine (machines.json "page": <user@host>, as
+~/curryflow/hb/<machine>.json there, over ssh; on the curryPlan machine itself, its entry has "page": true, directly),
+or --probe to inspect a host.
+
+usage: beat --machine NAME [--print]
+       beat --probe
+
+Run every minute (cron on Linux, a launchd daemon on macOS) from a clone of the pool repository. machines.json names
+the machine's authorized Docker pool (and optional slot presets) and the mounts to report; everything else is read from
+the machine: busy threads per NUMA node and per active job container, memory, swapping, disks, GPUs, Docker containers,
+and who uses the CPUs.
+
+Alerts: a container whose memory is above 90% of its limit, a machine with less than 5% of its memory available, a
+machine that swaps more than SWAP_RATE bytes a second over the last minute. They go into the heartbeat (the machines
+page shows them) and into ~/curryflow/exec/<machine>/alerts.json, which `executor wait` prints to whoever waits for a
+job of this machine; an alert keeps the time it was first seen while it lasts.
+
+Every ten minutes it pulls the clone; the heartbeat carries the clone's commit and how the last pull went (pull: ok,
+error, at). Every ten minutes it also brings this machine's main directory of each project (machines.json:
+projects.<project>.home.<machine>, the clone people read, e.g. ~/code/<project>) to the main of the project's GitHub
+repository ("repo"). It fetches that branch as refs/remotes/origin/main and fast-forwards the local main: with the work
+tree when main is checked out there (git refuses when a local change is in the way), the branch alone otherwise. It
+never switches the branch, merges or rewinds: a main with commits of its own stays as it is. The heartbeat says what
+it found (homes: branch, main, behind, ahead, at, error), so a directory that falls behind shows on the machines page.
+Submodules are not updated.
+With --probe (e.g. `ssh <host> python3 - --probe < beat`), prints the host's NUMA/L3 topology, memory, GPUs, disks,
+container backend and suggested slot CPU ranges as JSON without reading machines.json.
+
+macOS (DARWIN) has no /proc and pins no thread: CPU times come from Mach, memory and swapping from sysctl and vm_stat,
+and the machine is one node. A slot there has no CPUs of its own (its `cpus` only count its threads), so its busy
+threads are the machine's: what its load takes of the slot's share once the CPUs outside the slot are full, or the
+whole load up to the slot's size while the slot runs a job; its top processes are the machine's.
+"""
+import argparse
+import collections
+import json
+import os
+import pwd
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
+PULLED = os.path.join(ROOT, ".git", "cf-pull.json")
+HOMES = os.path.join(ROOT, ".git", "cf-homes.json")
+SWAPPED = os.path.join(ROOT, ".git", "cf-swap.json")
+SWAP_RATE = 4 << 20      # bytes a second swapped in and out, over the last minute, that make an alert
+MEM_USED, MEM_AVAIL = 0.90, 0.05
+PULL = 600
+BUDGET = 50              # seconds a run may take (cron ends it after 55): what is left bounds a main directory's fetch
+HOME_FETCH = 30
+START = time.time()
+DARWIN = sys.platform == "darwin"
+os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", "")
+
+
+def run(cmd, timeout=20, shell=False):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, shell=shell)
+        return r.stdout if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def cpu_list(spec):
+    out = []
+    for part in spec.replace(" ", "").split(","):
+        if not part:
+            continue
+        a, _, b = part.partition("-")
+        out += range(int(a), int(b or a) + 1)
+    return out
+
+
+def compress(cs):
+    cs, out, i = sorted(cs), [], 0
+    while i < len(cs):
+        j = i
+        while j + 1 < len(cs) and cs[j + 1] == cs[j] + 1:
+            j += 1
+        out.append(f"{cs[i]}-{cs[j]}" if j > i else str(cs[i]))
+        i = j + 1
+    return ",".join(out)
+
+
+def cpu_times():
+    t = {}
+    for line in open("/proc/stat"):
+        if line.startswith("cpu") and line[3].isdigit():
+            p = line.split()
+            v = [int(x) for x in p[1:9]]
+            t[int(p[0][3:])] = (sum(v), v[3] + v[4])
+    return t
+
+
+if DARWIN:
+    import ctypes
+    LIBC = ctypes.CDLL(None, use_errno=True)
+    LIBC.mach_host_self.restype = ctypes.c_uint
+    LIBC.host_processor_info.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.POINTER(ctypes.c_uint),
+                                         ctypes.POINTER(ctypes.POINTER(ctypes.c_uint)), ctypes.POINTER(ctypes.c_uint)]
+    LIBC.vm_deallocate.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.c_size_t]
+    MACH_HOST = LIBC.mach_host_self()
+
+    def cpu_times():
+        """{cpu: (ticks, idle ticks)} from host_processor_info(PROCESSOR_CPU_LOAD_INFO): user, system, idle, nice."""
+        n, info, count = ctypes.c_uint(), ctypes.POINTER(ctypes.c_uint)(), ctypes.c_uint()
+        if LIBC.host_processor_info(MACH_HOST, 2, ctypes.byref(n), ctypes.byref(info), ctypes.byref(count)):
+            return {}
+        t = {c: (sum(info[4 * c + k] for k in range(4)), info[4 * c + 2]) for c in range(n.value)}
+        LIBC.vm_deallocate(ctypes.c_uint.in_dll(LIBC, "mach_task_self_"), ctypes.cast(info, ctypes.c_void_p),
+                           count.value * 4)
+        return t
+
+
+def busy_per_cpu(seconds=2.0):
+    a = cpu_times()
+    time.sleep(seconds)
+    b = cpu_times()
+    return {c: 1 - (b[c][1] - a[c][1]) / max(1, b[c][0] - a[c][0]) for c in b if c in a}
+
+
+def numa_nodes():
+    if DARWIN:               # one node: every CPU of the machine
+        n = len(cpu_times())
+        return [(0, f"0-{n - 1}")] if n else []
+    base = "/sys/devices/system/node"
+    nodes = []
+    for d in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+        if d.startswith("node") and d[4:].isdigit():
+            nodes.append((int(d[4:]), open(f"{base}/{d}/cpulist").read().strip()))
+    return sorted(nodes)
+
+
+def memory():
+    if DARWIN:
+        # Available as the system would give it without swapping: free, inactive, speculative and purgeable pages.
+        total = int(run(["sysctl", "-n", "hw.memsize"]).strip() or 0)
+        text = run(["vm_stat"])
+        page = int((re.search(r"page size of (\d+) bytes", text) or [0, 16384])[1])
+        pages = sum(int(m.group(1)) for k in ("free", "inactive", "speculative", "purgeable")
+                    for m in [re.search(rf"Pages {k}:\s+(\d+)", text)] if m)
+        return {"total": total, "avail": min(total, pages * page)}
+    m = {}
+    for line in open("/proc/meminfo"):
+        k, v = line.split(":")
+        m[k] = int(v.split()[0]) * 1024
+    return {"total": m["MemTotal"], "avail": m["MemAvailable"]}
+
+
+def disks(mounts):
+    out = []
+    for mount in mounts:
+        try:
+            u = shutil.disk_usage(os.path.expanduser(mount))
+            out.append({"mount": mount, "total": u.total, "free": u.free})
+        except OSError as e:
+            out.append({"mount": mount, "error": str(e)})
+    return out
+
+
+def user_of(pid):
+    try:
+        uid = os.stat(f"/proc/{pid}").st_uid
+    except OSError:
+        return "?"
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return "容器" if uid >= 100000 else str(uid)
+
+
+def gpus():
+    q = run(["nvidia-smi", "--query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total",
+             "--format=csv,noheader,nounits"])
+    out, by_uuid = [], {}
+    for line in q.splitlines():
+        p = [x.strip() for x in line.split(",")]
+        if len(p) < 6:
+            continue
+        g = {"index": int(p[0]), "name": p[2], "util": int(p[3] or 0), "mem_used": int(p[4] or 0) << 20,
+             "mem_total": int(p[5] or 0) << 20, "procs": []}
+        by_uuid[p[1]] = g
+        out.append(g)
+    apps = run(["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,used_memory", "--format=csv,noheader,nounits"])
+    for line in apps.splitlines():
+        p = [x.strip() for x in line.split(",")]
+        if len(p) == 3 and p[0] in by_uuid:
+            by_uuid[p[0]]["procs"].append({"user": user_of(p[1]), "mem": int(p[2] or 0) << 20})
+    return out
+
+
+DOCKER_IDS = {}
+
+
+def docker(args, timeout=30):
+    text = run(["docker", *args], timeout=timeout)
+    if not text and shutil.which("sg"):
+        text = run(["sg", "docker", "-c", shlex.join(["docker", *args])], timeout=timeout)
+    return text
+
+
+def docker_containers():
+    if not shutil.which("docker"):
+        return None
+    DOCKER_IDS.clear()
+    names = docker(["ps", "-q"]).split()
+    if not names:
+        return []
+    usage = {}
+    for line in docker(["stats", "--no-stream", "--no-trunc", "--format", "{{.ID}} {{.MemUsage}} {{.PIDs}}"] + names).splitlines():
+        p = line.strip("'").split()
+        if len(p) >= 2:
+            usage[p[0]] = (mem_bytes(p[1]), int(p[-1]) if p[-1].isdigit() else None)
+    out = []
+    for c in json.loads(docker(["inspect"] + names) or "[]"):
+        cname = c["Name"].lstrip("/")
+        DOCKER_IDS[c["Id"]] = cname
+        host, st = c.get("HostConfig") or {}, c.get("State") or {}
+        cfg = c.get("Config") or {}
+        lb = cfg.get("Labels") or {}
+        used, procs = usage.get(c["Id"], (None, None))
+        mem_lim_int = int(host.get("Memory") or 0)
+        mem_lim_str = lb.get("cf.mem") or (f"{mem_lim_int >> 30}GiB" if mem_lim_int >= (1 << 30) else (str(mem_lim_int) if mem_lim_int else ""))
+        entry = {
+            "name": cname,
+            "state": "Running" if st.get("Running") else (st.get("Status") or "").capitalize(),
+            "cpus": host.get("CpusetCpus") or lb.get("cf.cpus") or "",
+            "mem_limit": mem_lim_str,
+            "mem_used": used,
+            "procs": procs,
+            "image": cfg.get("Image"),
+            "gpu": bool(host.get("DeviceRequests") or lb.get("cf.gpu")),
+            "work": [m["Source"] for m in c.get("Mounts") or [] if m.get("RW") and m.get("Destination") != "/"],
+        }
+        if lb.get("curryflow") == "1":
+            rid = lb.get("cf.id") or cname.removeprefix("cf-")
+            meta = load_json(os.path.expanduser(f"~/curryflow/meta/{rid}.json")) or {}
+            entry["cf_slot"] = lb.get("cf.slot") or meta.get("slot") or cname
+            entry["cf_job"] = {
+                "id": rid,
+                "who": meta.get("who") or lb.get("cf.who") or "",
+                "project": meta.get("project") or lb.get("cf.project") or "",
+                "commit": (meta.get("commit") or lb.get("cf.commit") or "")[:12],
+                "cmd": meta.get("cmd") or lb.get("cf.cmd") or "",
+                "start": int(meta.get("start") or lb.get("cf.start") or time.time()),
+            }
+        out.append(entry)
+    return out
+
+
+def containers():
+    return docker_containers()
+
+
+def processes():
+    """(cpu, threads, owner, command) of each process over 5% CPU; owner as owner_of names it."""
+    out = []
+    if DARWIN:               # ps there knows no psr (a thread has no CPU of its own), and comm is the whole path
+        for line in run(["ps", "-Ao", "pid=,pcpu=,uid=,comm="]).splitlines():
+            p = line.split(None, 3)
+            if len(p) == 4 and float(p[1]) >= 5:
+                out.append((None, float(p[1]) / 100, owner_of(int(p[0]), int(p[2])), os.path.basename(p[3])))
+        return out
+    for line in run(["ps", "-eo", "pid=,psr=,pcpu=,uid=,comm="]).splitlines():
+        p = line.split(None, 4)
+        if len(p) == 5 and float(p[2]) >= 5:
+            out.append((int(p[1]), float(p[2]) / 100, owner_of(int(p[0]), int(p[3])), p[4]))
+    return out
+
+
+def container_of(pid):
+    """The Docker container a process runs in, or None."""
+    try:
+        for line in open(f"/proc/{pid}/cgroup"):
+            m = re.search(r"docker[-/]([0-9a-f]{64})", line)
+            if m and m.group(1) in DOCKER_IDS:
+                return DOCKER_IDS[m.group(1)]
+    except OSError:
+        pass
+    return None
+
+
+CONTAINER_OWNER = {}
+
+
+def owner_of(pid, uid):
+    """A host user by name; a process in a container by who runs the job in that container's slot, else
+    "容器 <name>"."""
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        pass
+    if uid < 100000:
+        return str(uid)
+    c = container_of(pid)
+    if c is None:
+        return "容器"
+    return CONTAINER_OWNER.get(c) or f"容器 {c}"
+
+
+def load_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def mem_bytes(text):
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([KMGT]?)(?:i?B)?\s*", str(text or ""), re.I)
+    return int(float(m.group(1)) * 1024 ** " KMGT".index(m.group(2).upper() or " ")) if m else 0
+
+
+def swapped():
+    """Bytes swapped in and out so far."""
+    if DARWIN:
+        text = run(["vm_stat"])
+        page = int((re.search(r"page size of (\d+) bytes", text) or [0, 16384])[1])
+        return page * sum(int(m.group(1)) for k in ("Swapins", "Swapouts") for m in [re.search(rf"{k}:\s+(\d+)", text)] if m)
+    n = 0
+    for line in open("/proc/vmstat"):
+        k, v = line.split()
+        if k in ("pswpin", "pswpout"):
+            n += int(v)
+    return n * 4096
+
+
+def swap_rate():
+    """Bytes a second swapped in and out since the last run (None on the first)."""
+    now, last = {"t": time.time(), "n": swapped()}, load(SWAPPED)
+    keep(SWAPPED, now)
+    if not last or now["n"] < last.get("n", 0) or now["t"] - last.get("t", 0) > 600:
+        return None
+    return (now["n"] - last["n"]) / max(1, now["t"] - last["t"])
+
+
+def alerts(name, mem, boxes, rate):
+    found = []
+    for c in boxes or []:
+        limit = mem_bytes(c.get("mem_limit"))
+        if limit and (c.get("mem_used") or 0) > MEM_USED * limit:
+            found.append({"what": f"内存 {c['name']}", "text": f"容器 {c['name']} 用了 {c['mem_used'] / 2 ** 30:.1f} GiB，"
+                          f"上限 {limit / 2 ** 30:.0f} GiB"})
+    if mem["total"] and mem["avail"] < MEM_AVAIL * mem["total"]:
+        found.append({"what": "内存", "text": f"可用 {mem['avail'] / 2 ** 30:.1f} GiB，共 {mem['total'] / 2 ** 30:.0f} GiB"})
+    if rate is not None and rate > SWAP_RATE:
+        found.append({"what": "换页", "text": f"最近一分钟每秒换入换出 {rate / 2 ** 20:.0f} MiB"})
+    path = os.path.join(os.path.expanduser("~/curryflow/exec"), name, "alerts.json")
+    since = {a["what"]: a.get("since") for a in (load_json(path) or {}).get("alerts") or []}
+    at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    for a in found:
+        a["since"] = since.get(a["what"]) or at
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    keep(path, {"at": at, "alerts": found})
+    return found
+
+
+def collect(name, conf):
+    mem, boxes, rate = memory(), containers(), swap_rate()
+    CONTAINER_OWNER.clear()
+    active_by_slot = {}
+    for box in boxes or []:
+        job = box.get("cf_job")
+        if job and box.get("state") == "Running":
+            sname = box.get("cf_slot") or box["name"]
+            active_by_slot[sname] = box
+            if job.get("who"):
+                CONTAINER_OWNER[box["name"]] = f"{job['who'].split(':')[0]}（{sname}）"
+
+    busy = busy_per_cpu()
+    procs = processes()
+    total = lambda spec: round(sum(busy.get(c, 0) for c in cpu_list(spec)), 1) if spec else 0.0
+
+    def top(spec, n=2):
+        cs, agg = set(cpu_list(spec)), collections.Counter()
+        for psr, load, uid, comm in procs:
+            if psr is None or psr in cs:
+                agg[(uid, comm)] += load
+        return [{"user": u, "cmd": c, "threads": round(v, 1)} for (u, c), v in agg.most_common(n) if v >= 0.5]
+
+    users = collections.Counter()
+    for psr, load, uid, comm in procs:
+        users[uid] += load
+
+    pool_cfg = conf.get("pool") or {}
+    pool_cpus = pool_cfg.get("cpus") or ""
+    slots_cfg = conf.get("slots") or {}
+    active_pool_cpus = set()
+    for box in active_by_slot.values():
+        active_pool_cpus.update(cpu_list(box.get("cpus") or ""))
+    unclaimed_spec = compress([c for c in cpu_list(pool_cpus) if c not in active_pool_cpus]) if pool_cpus else ""
+    unclaimed_busy = total(unclaimed_spec) if unclaimed_spec else 0.0
+    free_dyn_slots = max(1, sum(1 for s, d in slots_cfg.items() if s not in active_by_slot and not d.get("cpus")))
+    slot_rows = []
+    shown_slots = set()
+
+    for s, d in slots_cfg.items():
+        shown_slots.add(s)
+        box = active_by_slot.get(s)
+        if box:
+            cspec = box.get("cpus") or d.get("cpus") or pool_cpus
+            tcnt = len(cpu_list(cspec)) or int(d.get("threads") or 1)
+            row = {
+                "name": s, "cpus": cspec, "threads": tcnt, "busy": total(cspec),
+                "top": top(cspec), "mem": box.get("mem_limit") or d.get("mem") or pool_cfg.get("default_mem") or "",
+                "container": box["name"], "job": box["cf_job"],
+            }
+            if d.get("note"):
+                row["note"] = d["note"]
+            slot_rows.append(row)
+        else:
+            cspec = d.get("cpus") or pool_cpus
+            tcnt = int(d.get("threads") or len(cpu_list(cspec)) or 1)
+            if d.get("cpus"):
+                s_busy = total(d["cpus"])
+                s_top = top(d["cpus"])
+            else:
+                s_busy = round(min(float(tcnt), unclaimed_busy / free_dyn_slots), 1)
+                s_top = top(unclaimed_spec) if s_busy >= 1.0 else []
+            row = {
+                "name": s,
+                "cpus": d.get("cpus") or (f"动态 {tcnt}T ⊂ {pool_cpus}" if pool_cpus else ""),
+                "threads": tcnt,
+                "busy": s_busy,
+                "top": s_top,
+            }
+            if d.get("mem") or pool_cfg.get("default_mem"):
+                row["mem"] = d.get("mem") or pool_cfg.get("default_mem")
+            if d.get("note"):
+                row["note"] = d["note"]
+            slot_rows.append(row)
+
+    for s, box in sorted(active_by_slot.items()):
+        if s in shown_slots:
+            continue
+        cspec = box.get("cpus") or pool_cpus
+        tcnt = len(cpu_list(cspec)) or 1
+        slot_rows.append({
+            "name": s, "cpus": cspec, "threads": tcnt, "busy": total(cspec),
+            "top": top(cspec), "mem": box.get("mem_limit") or "",
+            "container": box["name"], "job": box["cf_job"],
+        })
+
+    if not slot_rows and pool_cpus:
+        tcnt = len(cpu_list(pool_cpus)) or 1
+        slot_rows.append({
+            "name": "pool", "cpus": pool_cpus, "threads": tcnt, "busy": total(pool_cpus),
+            "top": top(pool_cpus), "mem": pool_cfg.get("mem") or "",
+            "note": "授权核池空闲",
+        })
+
+    clean_boxes = []
+    for c in boxes or []:
+        c_copy = {k: v for k, v in c.items() if not k.startswith("cf_")}
+        if c_copy.get("cpus") and c_copy.get("state") == "Running":
+            c_copy["busy"] = total(c_copy["cpus"])
+        clean_boxes.append(c_copy)
+
+    beat = {
+        "machine": name, "host": os.uname().nodename, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "threads": len(busy), "busy": round(sum(busy.values()), 1), "load": os.getloadavg()[0],
+        "nodes": [{"id": i, "cpus": spec, "threads": len(cpu_list(spec)), "busy": total(spec)} for i, spec in numa_nodes()],
+        "mem": mem, "disks": disks(conf.get("disks", ["/"])), "gpus": gpus(), "containers": clean_boxes,
+        "slots": slot_rows,
+        "users": [{"user": u, "threads": round(v, 1)} for u, v in users.most_common(6) if v >= 0.5],
+        "pull": pulled(), "swap_rate": rate,
+    }
+    if pool_cfg:
+        used_pool_cpus = set()
+        for box in active_by_slot.values():
+            used_pool_cpus.update(cpu_list(box.get("cpus") or ""))
+        beat["pool"] = {
+            "cpus": pool_cpus,
+            "threads": len(cpu_list(pool_cpus)),
+            "used_threads": len(used_pool_cpus),
+            "mem": pool_cfg.get("mem") or "",
+        }
+    beat["alerts"] = alerts(name, mem, clean_boxes, rate)
+    return beat
+
+
+def probe_darwin():
+    sysctl = lambda k: run(["sysctl", "-n", k]).strip()
+    levels = []
+    for i in range(int(sysctl("hw.nperflevels") or 0)):
+        g = lambda k: sysctl(f"hw.perflevel{i}.{k}")
+        levels.append({"name": g("name"), "cpus": int(g("logicalcpu") or 0), "cpus_per_l2": int(g("cpusperl2") or 0),
+                       "l2_mb": int(g("l2cachesize") or 0) >> 20})
+    load, mem = busy_per_cpu(), memory()
+    print(json.dumps({
+        "host": os.uname().nodename, "os": "macOS " + run(["sw_vers", "-productVersion"]).strip(),
+        "cpu": sysctl("machdep.cpu.brand_string"), "mem_gb": mem["total"] >> 30, "avail_gb": mem["avail"] >> 30,
+        "threads": len(load), "busy_threads": round(sum(load.values()), 1), "perf_levels": levels, "pinning": False,
+        "note": "macOS 不钉核、没有 cgroup：槽位写成线程数配额（cpus 0-<N-1>）和内存预算，机器标 named_only",
+        "gpus": gpus(), "containers": containers(), "disks": disks(["/", os.path.expanduser("~")]),
+        "load1": os.getloadavg()[0],
+    }, ensure_ascii=False, indent=1))
+
+
+def probe():
+    if DARWIN:
+        return probe_darwin()
+    rows = [l.split(",") for l in run(["lscpu", "-p=CPU,CORE,SOCKET,NODE,CACHE"]).splitlines() if not l.startswith("#")]
+    l3 = {}
+    for r in rows:
+        cpu, core, sock, node = r[:4]
+        key = (sock, node or "0", r[-1])
+        l3.setdefault(key, {"cpus": [], "cores": set()})
+        l3[key]["cpus"].append(int(cpu))
+        l3[key]["cores"].add(core)
+    load = busy_per_cpu()
+    nodes = {}
+    for (_, node, _), v in l3.items():
+        n = nodes.setdefault(node, {"cpus": [], "l3": []})
+        n["cpus"] += v["cpus"]
+        n["l3"].append(compress(v["cpus"]))
+    for node, n in nodes.items():
+        mi = f"/sys/devices/system/node/node{node}/meminfo"
+        if os.path.exists(mi):
+            for l in open(mi):
+                if "MemTotal" in l:
+                    n["mem_gb"] = int(l.split()[-2]) >> 20
+                if "MemFree" in l:
+                    n["free_gb"] = int(l.split()[-2]) >> 20
+        n["busy_pct"] = round(100 * sum(load.get(c, 0) for c in n["cpus"]) / max(1, len(n["cpus"])))
+        n["cpus"] = compress(n["cpus"])
+    sims, acc = [], None
+    for key in sorted(l3, key=lambda k: min(l3[k]["cpus"])):
+        v = l3[key]
+        if acc and acc["node"] == key[1]:
+            acc["cpus"] += v["cpus"]
+            acc["cores"] |= v["cores"]
+        else:
+            acc = {"node": key[1], "cpus": list(v["cpus"]), "cores": set(v["cores"])}
+        if len(acc["cores"]) >= 8:
+            sims.append({"node": acc["node"], "cpus": compress(acc["cpus"]), "cores": len(acc["cores"])})
+            acc = None
+    mem = memory()
+    print(json.dumps({
+        "host": os.uname().nodename, "mem_gb": mem["total"] >> 30, "avail_gb": mem["avail"] >> 30,
+        "numa": nodes, "sim_slots": sims, "gpus": gpus(), "containers": containers(),
+        "disks": disks(["/", os.path.expanduser("~")]), "load1": os.getloadavg()[0],
+    }, ensure_ascii=False, indent=1))
+
+
+def load(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def keep(path, state):
+    with open(path + ".tmp", "w") as f:
+        json.dump(state, f, ensure_ascii=False)
+    os.replace(path + ".tmp", path)
+
+
+def pulled():
+    p = load(PULLED)
+    head = run(["git", "-C", ROOT, "rev-parse", "HEAD"]).strip()
+    return {"head": head[:12] or None, "ok": p.get("ok"), "at": p.get("at"), "error": p.get("error")}
+
+
+def pull(proxy):
+    """git pull every PULL seconds; how it went goes into the heartbeats, so a clone that falls behind shows."""
+    last = load(PULLED)
+    if time.time() - last.get("tried", 0) < PULL:
+        return
+    keep(PULLED, {**last, "tried": time.time()})
+    try:
+        git("pull", "-q", "--ff-only", proxy=proxy)
+        keep(PULLED, {"tried": time.time(), "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "ok": True})
+    except (SystemExit, subprocess.TimeoutExpired) as e:
+        keep(PULLED, {"tried": time.time(), "at": last.get("at"), "ok": False, "error": str(e)[-300:]})
+
+
+def home_paths(projects, machine):
+    return {p: d["home"][machine] for p, d in projects.items()
+            if isinstance(d, dict) and isinstance(d.get("home"), dict) and machine in d["home"]}
+
+
+def homes(projects, machine):
+    """What the last look at this machine's main directories found, for the heartbeat."""
+    state = load(HOMES)
+    return [{"project": p, "path": path, **{k: v for k, v in state.get(p, {}).items() if k != "tried"}}
+            for p, path in home_paths(projects, machine).items()]
+
+
+def sync_homes(projects, machine, proxy):
+    """Every PULL seconds, each main directory of this machine at its GitHub main (sync_home); one that this run has
+    no time left for waits for the next run."""
+    state = load(HOMES)
+    for p, path in home_paths(projects, machine).items():
+        last = state.get(p, {})
+        left = BUDGET - (time.time() - START)
+        if time.time() - last.get("tried", 0) < PULL or left < 10:
+            continue
+        state[p] = {**last, "tried": time.time()}
+        keep(HOMES, state)
+        try:
+            found = sync_home(os.path.expanduser(path), projects[p]["repo"], proxy, min(HOME_FETCH, left - 5))
+            state[p] = {"tried": time.time(), "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **found}
+        except (SystemExit, subprocess.TimeoutExpired, OSError) as e:
+            state[p] = {**last, "tried": time.time(), "error": str(e)[-300:]}
+        keep(HOMES, state)
+
+
+def sync_home(path, repo, proxy, timeout):
+    """Fetch GitHub's main into the clone at `path` and fast-forward its main to it; what the clone is at then."""
+    g = lambda *args, **kw: git(*args, cwd=path, **kw)
+    g("fetch", "-q", "--no-tags", "--no-recurse-submodules", repo, "+refs/heads/main:refs/remotes/origin/main", proxy=proxy,
+      timeout=timeout)
+    branch = g("rev-parse", "--abbrev-ref", "HEAD")           # HEAD when no branch is checked out
+
+    def state():
+        main = g("for-each-ref", "--format=%(objectname)", "refs/heads/main")
+        if not main:
+            return {"branch": branch, "main": None, "error": "the clone has no branch main"}
+        ahead, behind = g("rev-list", "--left-right", "--count", "refs/heads/main...refs/remotes/origin/main").split()
+        return {"branch": branch, "main": main[:12], "behind": int(behind), "ahead": int(ahead)}
+
+    found = state()
+    if found.get("behind") and not found["ahead"]:
+        try:
+            if branch == "main":       # in a session of its own: the work tree's update is not cut short with this run
+                g("merge", "-q", "--ff-only", "refs/remotes/origin/main", timeout=120, detach=True)
+            else:
+                g("fetch", "-q", ".", "refs/remotes/origin/main:refs/heads/main")
+            found = state()
+        except (SystemExit, subprocess.TimeoutExpired) as e:
+            found["error"] = str(e)[-300:]
+    return found
+
+
+def git(*args, input=None, proxy=None, cwd=None, timeout=45, detach=False):
+    ssh = ("ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new"
+           " -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ControlMaster=auto -o ControlPersist=10m -o ControlPath=~/.ssh/cf-%C")
+    if proxy:
+        ssh += f" -o 'ProxyCommand=nc -X connect -x {proxy} %h %p'"
+    env = {**os.environ, "GIT_SSH_COMMAND": ssh, "GIT_TERMINAL_PROMPT": "0"}
+    r = subprocess.run(["git", *args], cwd=cwd or ROOT, input=input, capture_output=True, text=True, env=env,
+                       timeout=timeout, start_new_session=detach)
+    if r.returncode:
+        raise SystemExit(f"git {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def main():
+    globals().update(json.loads(os.environ.get("CF_POOL_TUNE") or "{}"))
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--machine")
+    ap.add_argument("--print", action="store_true")
+    ap.add_argument("--probe", action="store_true")
+    a = ap.parse_args()
+    if a.probe:
+        return probe()
+    if not a.machine:
+        ap.error("--machine is required (or use --probe)")
+    pool = json.load(open(os.path.join(ROOT, "machines.json")))
+    conf, projects = pool["machines"].get(a.machine), pool.get("projects") or {}
+    if conf is None:
+        raise SystemExit(f"machines.json has no machine {a.machine}")
+    beat = collect(a.machine, conf)
+    if home_paths(projects, a.machine):
+        beat["homes"] = homes(projects, a.machine)
+    text = json.dumps(beat, ensure_ascii=False)
+    if a.print:
+        print(json.dumps(beat, ensure_ascii=False, indent=1))
+        return
+    proxy = conf.get("proxy")
+    target = f"curryflow/hb/{a.machine}.json"
+    if conf.get("page"):      # this machine is the curryPlan machine itself
+        path = os.path.expanduser(f"~/{target}")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w") as f:
+            f.write(text)
+        os.replace(path + ".tmp", path)
+    else:
+        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", pool["page"],
+                            f"mkdir -p curryflow/hb && cat > {target}.tmp && mv {target}.tmp {target}"],
+                           input=text, capture_output=True, text=True, timeout=30)
+        if r.returncode:
+            print(f"beat: heartbeat not written to {pool['page']}: {r.stderr.strip()[-300:]}", file=sys.stderr)
+    pull(proxy)
+    sync_homes(projects, a.machine, proxy)
+
+
+if __name__ == "__main__":
+    main()
