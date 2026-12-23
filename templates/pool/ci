@@ -1034,6 +1034,7 @@ class Service:
                 continue
             conf = self.flow.machine_conf(m)
             slots = conf["slots"]
+            own = lambda s: slots[s].get("owner") == "ci"     # ours alone: no slot of the others is kept free for it
             kept = lambda s: slots[s].get("owner") or str(slots[s].get("note") or "").startswith("专供")
             running = [x for x in self.seen[m] if not x.get("reason")]
             ids = {x.get("who") for x in running}
@@ -1050,11 +1051,12 @@ class Service:
             free = [s for s in slots if s not in taken and not kept(s)]
             size = lambda s: slots[s].get("threads") or ncpus(slots[s].get("cpus"))
             ours = {s: slots[s] for s in p["slots"] if s in free}
+            mine = {s: slots[s] for s in p["slots"] if own(s) and s not in taken}
             # Slots can share CPUs: as many are free as there are threads and memory for.
             big, bigm = max([size(s) for s in free] or [1]), max([gib(slots[s].get("mem")) for s in free] or [1])
             n = int(min(len(free), threads // big, mem // bigm)) - p.get("keep_free", 1)
-            if n > 0 and ours:
-                out[m] = {"n": n, "slots": ours}
+            if mine or (n > 0 and ours):
+                out[m] = {"n": n if ours else 0, "slots": {**mine, **(ours if n > 0 else {})}, "own": set(mine)}
         return out
 
     def order(self, r, j):
@@ -1084,15 +1086,19 @@ class Service:
         for r, j in sorted(rest, key=lambda x: (self.order(*x)[0], bool(x[1]["spec"].get("colab")), self.order(*x))):
             spec, fits = j["spec"], []
             for m, room in rooms.items():
-                if room["n"] < 1 or spec.get("on") and m not in spec["on"]:
+                if spec.get("on") and m not in spec["on"]:
                     continue
                 for s, c in room["slots"].items():
+                    if room["n"] < 1 and s not in room["own"]:
+                        continue
                     if c.get("threads", 0) >= spec["threads"] and gib(c.get("mem")) >= spec["mem"] and (not spec.get("gpu") or c.get("gpu")):
                         warm = self.state["last_slot"].get(f"{m}/{s}/{j['project']}") or 0
-                        fits.append((m in j["avoid"], -warm, gib(c.get("mem")), m, s))
+                        # The large slot of our own is for the jobs that need its memory, the others take it last.
+                        mine = s in room["own"]
+                        fits.append((m in j["avoid"], -warm, mine != (spec["mem"] > 60), gib(c.get("mem")), m, s))
             if fits:
-                m, s = min(fits)[3:]
-                rooms[m]["n"] -= 1
+                m, s = min(fits)[4:]
+                rooms[m]["n"] -= s not in rooms[m]["own"]
                 rooms[m]["slots"].pop(s)
                 self.launch(r, j, m, s)
             else:
