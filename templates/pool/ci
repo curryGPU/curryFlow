@@ -241,8 +241,10 @@ class CI:
         self.save()                 # before anything starts: after a crash the tag finds the container
         m, slot, threads, mem = place
         jobs = os.path.join(ROOT, "ci-jobs")
+        tools = [f for f in sorted(os.listdir(jobs)) if f.endswith(".py")]
         script = "\n".join([f"# ci {name}: {phase}", *(f"export {r.upper()}_COMMIT={sha}" for r, sha in commits.items()),
                             f"PHASE={phase} JOB={name} REPOS='{' '.join(commits)}'", open(os.path.join(jobs, "lib.sh")).read(),
+                            *(f"cat > \"$OUT_DIR/{f}\" <<'END-OF-{f}'\n{open(os.path.join(jobs, f)).read()}\nEND-OF-{f}" for f in tools),
                             open(os.path.join(jobs, job["script"].split()[0])).read() if "script" in job else job["cmd"]])
         args = job.get("script", "").split()[1:]
         code, out, err = flow("run", "--machine", m, "--slot", slot, "--threads", str(threads), "--mem", mem, "--project", job["repos"][0],
