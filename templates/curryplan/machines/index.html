@@ -135,19 +135,21 @@ svg.sp line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-s
   }
   const boxOf = (b, s) => s.container && (b.containers || []).find((x) => x.name === s.container);
   // The containers that live in a slot kept for one purpose. flow did not start them, so they carry no slot: one that
-  // mounts the slot's directory is the slot's, and so is one pinned to the same CPUs.
-  function residents(b, s) {
+  // mounts the slot's directory is the slot's, and so is one pinned to the same CPUs, or named in the slot's "containers".
+  function residents(b, s, named) {
     if (!own(s) || s.job) return [];
     const boxes = (b.containers || []).filter((x) => x.state === "Running");
-    const home = boxes.filter((x) => (x.work || []).some((w) => (w + "/").includes(`/slots/${s.name}/`)));
+    const home = boxes.filter((x) => named.includes(x.name) || (x.work || []).some((w) => (w + "/").includes(`/slots/${s.name}/`)));
     return boxes.filter((x) => home.includes(x) || home.some((h) => h.cpus && h.cpus === x.cpus));
   }
-  function residentCard(m, s, boxes) {
+  // A slot without "mem" holds nothing back for its containers: what they use is shown without a share of it.
+  function residentCard(m, s, boxes, share) {
     const [name, about] = s.note.replace(/^专供\s*/, "").replace(/，不接作业$/, "").split("：");
-    const busy = Math.max(...boxes.map((x) => x.busy || 0)), used = boxes.reduce((t, x) => t + (x.mem_used || 0), 0);
+    const known = boxes.filter((x) => x.busy != null), busy = Math.max(0, ...known.map((x) => x.busy)), used = boxes.reduce((t, x) => t + (x.mem_used || 0), 0);
     return `<div class="card job" data-c="m-${esc(m.name)}-${esc(s.name)}"><h3>${esc(name)} <span class="v">${esc(s.name)}</span><span class="r">常驻</span></h3>
       <p class="c">${esc(about || "专用")}</p>
-      <div class="two">${meter("CPU", busy, s.threads, `${busy}<span> / ${s.threads} 线程</span>`)}${meter("内存", used, bytes(s.mem), `${gb(used)}<span> / ${esc((s.mem || "-").replace("GiB", " G"))}</span>`, 90)}</div>
+      ${share ? `<div class="two">${meter("CPU", busy, s.threads, `${busy}<span> / ${s.threads} 线程</span>`)}${meter("内存", used, bytes(s.mem), `${gb(used)}<span> / ${esc((s.mem || "-").replace("GiB", " G"))}</span>`, 90)}</div>`
+        : `<p class="f">用了内存 ${gb(used)}，不预留核和内存</p>`}
       <p class="f">容器：<span class="mono">${boxes.map((x) => esc(x.name)).join("，")}</span></p></div>`;
   }
   function jobCard(m, s, box) {
@@ -175,8 +177,8 @@ svg.sp line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-s
     const b = m.beat, c = m.conf;
     if (!b) return `<section class="sec" id="m-${esc(m.name)}" data-c="m-${esc(m.name)}"><h2>${esc(m.name)} <small class="stale">没有心跳</small></h2></section>`;
     const stale = secs(b.at) > 200;
-    const all = (b.slots || []).map((x) => ({ s: x, box: boxOf(b, x) })).map((x) => ({ ...x, st: slotState(x.s, x.box), live: residents(b, x.s) }));
-    const jobs = all.filter((x) => x.s.job || x.live.length).map((x) => x.s.job ? jobCard(m, x.s, x.box) : residentCard(m, x.s, x.live)).join("");
+    const all = (b.slots || []).map((x) => ({ s: x, box: boxOf(b, x) })).map((x) => ({ ...x, st: slotState(x.s, x.box), live: residents(b, x.s, ((c.slots || {})[x.s.name] || {}).containers || []) }));
+    const jobs = all.filter((x) => x.s.job || x.live.length).map((x) => x.s.job ? jobCard(m, x.s, x.box) : residentCard(m, x.s, x.live, !!((c.slots || {})[x.s.name] || {}).mem)).join("");
     const chips = all.filter((x) => !x.s.job && !x.live.length).map(({ s, st }) =>
       `<span class="${st[0]}" title="${esc([s.note, "核 " + s.cpus].filter(Boolean).join("；"))}"><b>${esc(s.name)}</b> ${st[0] === "own" ? "" : st[1]}${st[0] ? "" : `<span class="dim" style="border:0;padding:0"> ${s.threads} 线程 · ${esc((s.mem || "-").replace("GiB", " G"))}</span>`}${s.note && !/^docker/.test(s.note) ? ` <span class="dim" style="border:0;padding:0">${esc(s.note.replace(/，不接作业$/, ""))}</span>` : ""}</span>`).join("");
     const pool = new Set((b.slots || []).map((s) => s.container).filter(Boolean).concat(all.flatMap((x) => x.live.map((y) => y.name))));
