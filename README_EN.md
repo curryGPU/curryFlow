@@ -2,13 +2,14 @@
 
 A zero-daemon, pure-Docker multi-machine job scheduler over `SSH + flock`, paired with a staged workspace-hygiene acceptance framework (`ci/accept`) and a single-source engineering docs & fleet dashboard (`curryPlan`).
 
-[中文](README.md) | **English**
+[中文](README.md) | **English** | [Website (currygpu.com)](https://currygpu.com) | [Zhihu Column](https://www.zhihu.com/column/c_2045062272595318728)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Version: v0.2.0](https://img.shields.io/badge/Version-v0.2.0-008080.svg)](VERSION)
 [![Runtime: Pure Docker](https://img.shields.io/badge/Runtime-Pure%20Docker%20(Zero%20Daemon)-2496ED.svg)](templates/pool/flow)
 [![Topology: NUMA & L3](https://img.shields.io/badge/Topology-NUMA%20%7C%20L3%20CCD%20%7C%20Cores-orange.svg)](templates/pool/beat)
-[![Workflow: Agent Ready](https://img.shields.io/badge/Agent-SKILL.md%20Ready-6f42c1.svg)](SKILL.md)
+[![Website: currygpu.com](https://img.shields.io/badge/Website-currygpu.com-1D428A.svg)](https://currygpu.com)
+[![Zhihu: Column](https://img.shields.io/badge/Zhihu-Column-0066FF.svg)](https://www.zhihu.com/column/c_2045062272595318728)
 
 ---
 
@@ -223,6 +224,13 @@ Issues and Pull Requests are welcome:
 
 1. Run `./ci/accept` before submitting to verify documentation metadata, script syntax, and privacy checks.
 2. Never include real server IPs, private domains, SSH aliases, personal home paths, internal project codenames, or secrets in commits, configs, or tests.
+
+---
+
+## Links
+
+- **Official Website**: [https://currygpu.com](https://currygpu.com)
+- **Zhihu Column (Chinese)**: [https://www.zhihu.com/column/c_2045062272595318728](https://www.zhihu.com/column/c_2045062272595318728)
 
 ---
 
