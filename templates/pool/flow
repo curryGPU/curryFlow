@@ -3,16 +3,15 @@
 over SSH and runs every job in its own dedicated Docker container (`docker run -d --init`). Zero remote `executor`.
 
 usage: flow run --machine M [--slot S] [--threads N | --cpus SPEC] [--mem SIZE] [--gpu SPEC] --project P
-                [--commit REV | --here] [--timeout SECONDS] [--clean] [--isolated] [--no-wait] [--image NAME]
+                [--commit REV | --here] [--timeout SECONDS] [--clean] [--isolated [--keys]] [--no-wait] [--image NAME]
                 -- COMMAND...
        flow wait [M:]ID          (also: flow attach) follow a job container to completion
        flow cancel [M:]ID        stop and clean up a running job container
        flow log [M:]ID [-n N]    tail a job container's stdout/stderr log
        flow ls [--machine M]...  list running/recent job containers and host alerts across the pool
 
---isolated is for commits nobody has read yet (ci): the container gets neither the host's SSH keys nor its GitHub token,
-its dependency cache (<deps_cache>-ci, which may take over what the other has built, /opt/cf-installed, read-only) and its work tree (<slot directory>-ci) are not those of the jobs started by hand,
-and nothing an earlier job left in them is executed or followed by the host.
+--isolated is for ci: the job has a work tree of its own (<slot directory>-ci) and no SSH keys, GitHub token or proxy.
+With --keys it has them, in the same tree: the step before, which fetches what the job needs.
 
 --image runs the job in another image than the pool's, one the machine lists in machines.json under "images":
   {NAME: {"image": TAG, "env": {...}, "network": docker network (default bridge), "hosts": {HOSTNAME: CONTAINER},
@@ -44,7 +43,7 @@ SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAli
        "-o", "ServerAliveCountMax=4"]
 
 REMOTE_PY = r'''
-import base64, calendar, collections, fcntl, glob, json, os, pwd, re, shlex, shutil, signal, subprocess, sys, tempfile, time
+import base64, calendar, collections, fcntl, glob, json, os, pwd, re, shlex, shutil, signal, subprocess, sys, time
 
 os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", "")
 DARWIN = sys.platform == "darwin"
@@ -413,38 +412,9 @@ def sweep_tmpdir(path):
             except OSError:
                 pass
 
-def only_dir(path):
-    """PATH is a directory of ours or does not exist: a job can leave a link here that points out of its container."""
-    if os.path.lexists(path) and (os.path.islink(path) or not os.path.isdir(path)):
-        os.unlink(path)
-
-def only_file(path):
-    if os.path.islink(path) or (os.path.lexists(path) and not os.path.isfile(path)):
-        shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.unlink(path)
-
-def fresh_git(tree, mirror, sha):
-    """A new .git in TREE at SHA: the configuration and hooks a job left in the old one would run on the host. Files
-    that already have the commit's content keep their time, so .build/ stays incremental."""
-    tmp = tempfile.mkdtemp(prefix=".cf-git-", dir=os.path.dirname(tree))
-    subprocess.run(["git", "init", "-q", tmp], check=True)
-    subprocess.run(["git", "-C", tmp, "fetch", "-q", "--no-tags", mirror, sha], check=True)
-    old = os.path.join(tree, ".git")
-    if os.path.isdir(old) and not os.path.islink(old):
-        shutil.rmtree(old)
-    elif os.path.lexists(old):
-        os.unlink(old)
-    os.makedirs(tree, exist_ok=True)
-    os.rename(os.path.join(tmp, ".git"), old)
-    shutil.rmtree(tmp)
-    subprocess.run(["git", "-C", tree, "read-tree", sha], check=True)
-    subprocess.run(["git", "-C", tree, "update-index", "-q", "--refresh"], capture_output=True)
-
-def prepare_worktree(workdir, project, mirror, sha, clean, deps_cache, image, isolated=False):
+def prepare_worktree(workdir, project, mirror, sha, clean, deps_cache, image):
     os.makedirs(workdir, exist_ok=True)
     tree = os.path.join(workdir, project)
-    if isolated:
-        only_dir(tree)
-        fresh_git(tree, mirror, sha)
     if not os.path.isdir(os.path.join(tree, ".git")):
         tmp = f"{tree}.tmp{os.getpid()}"
         shutil.rmtree(tmp, ignore_errors=True)
@@ -464,13 +434,7 @@ def prepare_worktree(workdir, project, mirror, sha, clean, deps_cache, image, is
     subprocess.run(["git", "-C", tree, "clean", "-fdq"], check=True)
     stamp_path = os.path.join(tree, ".build", ".cf-env.json")
     deps_path = os.path.join(tree, "deps.json")
-    if isolated:
-        only_dir(os.path.join(tree, ".build"))
-        only_dir(os.path.join(tree, ".build", "tmp"))
-        for p in [stamp_path, *glob.glob(glob.escape(stamp_path) + ".tmp*")]:   # jdump writes through the second
-            only_file(p)
-    # A deps.json that is a link would copy a file of the host into the job's tree.
-    cur_env = {"deps": open(deps_path).read() if os.path.isfile(deps_path) and not os.path.islink(deps_path) else "",
+    cur_env = {"deps": open(deps_path).read() if os.path.isfile(deps_path) else "",
                "cache": deps_cache, "image": image}
     old_env = jload(stamp_path)
     if clean or (old_env is not None and old_env != cur_env):
@@ -528,35 +492,9 @@ def prepare_etc_overlay(image, workdir, uid, gid, user, home, key="base"):
     gr_lines.append(f"{user}:x:{gid}:")
     pw_out = os.path.join(workdir, ".cf-passwd")
     gr_out = os.path.join(workdir, ".cf-group")
-    only_file(pw_out)
-    only_file(gr_out)
     open(pw_out, "w").write("\n".join(pw_lines) + "\n")
     open(gr_out, "w").write("\n".join(gr_lines) + "\n")
     return pw_out, gr_out
-
-# In an isolated container: 127.0.0.1:PORT there is the proxy's socket file, so the container needs no host network.
-RELAY = """
-import socket, sys, threading
-def copy(a, b):
-    try:
-        while (d := a.recv(1 << 16)):
-            b.sendall(d)
-    except OSError:
-        pass
-    try:
-        b.shutdown(socket.SHUT_WR)
-    except OSError:
-        pass
-s = socket.create_server(("127.0.0.1", int(sys.argv[1])), backlog=128)
-while True:
-    c, _ = s.accept()
-    try:
-        u = socket.socket(socket.AF_UNIX); u.connect("/run/cf-proxy/" + sys.argv[2])
-    except OSError:
-        c.close(); continue
-    for x, y in ((c, u), (u, c)):
-        threading.Thread(target=copy, args=(x, y), daemon=True).start()
-"""
 
 def op_mirror():
     project = REQ["project"]
@@ -702,6 +640,7 @@ def op_start():
             workdir = os.path.join(work_root, f"w{k}")
             slot_label = f"w{k}"
         isolated = bool(REQ.get("isolated"))
+        bare = bool(other) or isolated and not REQ.get("keys")       # neither keys nor token nor proxy
         if isolated:
             workdir += "-ci"
         elif other:
@@ -713,17 +652,13 @@ def op_start():
     try:
         deps_cache = os.path.expanduser(m["deps_cache"]) if m.get("deps_cache") else os.path.expanduser("~/deps/cache")
         deps_tools = os.path.expanduser(m.get("deps_tools") or os.path.join(os.path.dirname(deps_cache), "tools"))
-        built = os.path.join(deps_cache, "installed")
-        if isolated:
-            deps_cache += "-ci"
         os.makedirs(deps_cache, exist_ok=True)
         os.makedirs(deps_tools, exist_ok=True)
 
-        tree = prepare_worktree(workdir, project, mirror, sha, REQ.get("clean", False), deps_cache, image, isolated)
+        tree = prepare_worktree(workdir, project, mirror, sha, REQ.get("clean", False), deps_cache, image)
         uid, gid = os.getuid(), os.getgid()
         user = pwd.getpwuid(uid).pw_name
         home = os.path.join(workdir, ".home")
-        only_dir(home)
         os.makedirs(home, exist_ok=True)
         pw_file, gr_file = prepare_etc_overlay(image, workdir, uid, gid, user, home, f"image-{other}" if other else "base")
 
@@ -744,15 +679,11 @@ def op_start():
             "GIT_SSH_COMMAND": container_ssh(proxy),
             "CUDA_VISIBLE_DEVICES": gpu_req if gpu_req else "",
         }
-        # A proxy on the host's loopback: a job by hand shares the host's network to reach it, an isolated one only gets the
-        # proxy's socket file ("proxy_socket" of the machine), and goes direct when there is none.
-        if other:
+        if bare:
             proxy = None
+        # A proxy on the host's loopback is reached by sharing the host's network.
         loopback = bool(proxy) and (proxy.startswith("127.") or proxy.startswith("localhost"))
-        sock = os.path.expanduser(m.get("proxy_socket") or "") if isolated and loopback else ""
-        if isolated and loopback and not sock:
-            proxy = None
-        if isolated or other:
+        if bare:
             del env["GIT_SSH_COMMAND"]
             env["GIT_TERMINAL_PROMPT"] = "0"
         if proxy:
@@ -794,9 +725,7 @@ def op_start():
             "-v", f"{workdir}:{workdir}",
             "-v", f"{deps_cache}:{deps_cache}",
             "-v", f"{deps_tools}:/opt/tools:ro",
-            *(["-v", f"{built}:/opt/cf-installed:ro"] if isolated and os.path.isdir(built) else []),
-            *(["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "65536"] if isolated else
-              ["--network", spec.get("network") or "bridge", *hosts, *image_mounts(spec, other)] if other else
+            *(["--network", spec.get("network") or "bridge", *hosts, *image_mounts(spec, other)] if other else [] if bare else
               ["-v", f"{os.path.expanduser('~/.ssh')}:{SSH_MOUNT}:ro"]),
             "-v", f"{pw_file}:/etc/passwd:ro",
             "-v", f"{gr_file}:/etc/group:ro",
@@ -816,9 +745,9 @@ def op_start():
             "--label", f"cf.workdir={workdir}",
             "--label", f"cf.image={other}",
         ]
-        if os.path.isfile(TOKEN_FILE) and not isolated and not other:
+        if os.path.isfile(TOKEN_FILE) and not bare:
             run_args.extend(["-v", f"{TOKEN_FILE}:/run/cf-gh-token:ro"])
-        if loopback and not isolated:
+        if loopback:
             run_args.extend(["--network", "host"])
         else:
             run_args.extend(["--hostname", f"cf-{REQ['machine']}-{slot_label}"])
@@ -831,12 +760,7 @@ def op_start():
             'if [ -r /run/cf-gh-token ]; then export GH_TOKEN="$(tr -d \'\\r\\n\' </run/cf-gh-token)"; fi; '
             f'exec timeout --signal=TERM --kill-after=15 {timeout_s}s bash -c "$1"'
         )
-        if sock:
-            port = proxy.rsplit(":", 1)[1]
-            run_args.extend(["-v", f"{os.path.dirname(sock)}:/run/cf-proxy:ro"])
-            inner = ('python3 -c "$2" "$3" "$4" & for i in $(seq 50); do (exec 3<>"/dev/tcp/127.0.0.1/$3") 2>/dev/null && break; sleep 0.1; done; '
-                     + inner)
-        run_args.extend([image, "bash", "-c", inner, "cf-job", cmd_str, *([RELAY, port, os.path.basename(sock)] if sock else [])])
+        run_args.extend([image, "bash", "-c", inner, "cf-job", cmd_str])
 
         with open(lock_path, "w") as lf:
             fcntl.flock(lf, fcntl.LOCK_EX)
@@ -1396,6 +1320,7 @@ def cmd_run(a):
         "timeout": a.timeout,
         "clean": a.clean,
         "isolated": a.isolated,
+        "keys": a.keys,
         "image": a.image,
         "who": who(),
     }
@@ -1529,7 +1454,8 @@ def main():
     g.add_argument("--here", action="store_true")
     r.add_argument("--timeout", type=int, default=14400, help="秒，默认 4 小时")
     r.add_argument("--clean", action="store_true", help="跑之前清空工作树的 .build/")
-    r.add_argument("--isolated", action="store_true", help="不给容器 SSH 钥匙和 GitHub token，依赖缓存和工作树另放一份")
+    r.add_argument("--isolated", action="store_true", help="ci 的作业：工作树另放一份，不给 SSH 钥匙、GitHub token 和代理")
+    r.add_argument("--keys", action="store_true", help="同 --isolated 一起：这一步要取依赖，给钥匙、token 和代理")
     r.add_argument("--no-wait", action="store_true")
     for name in ("wait", "attach", "cancel"):
         sub.add_parser(name).add_argument("id")
