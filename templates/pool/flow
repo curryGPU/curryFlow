@@ -3,7 +3,8 @@
 over SSH and runs every job in its own dedicated Docker container (`docker run -d --init`). Zero remote `executor`.
 
 usage: flow run --machine M [--slot S] [--threads N | --cpus SPEC] [--mem SIZE] [--gpu SPEC] --project P
-                [--commit REV | --here] [--timeout SECONDS] [--clean] [--isolated] [--no-wait] -- COMMAND...
+                [--commit REV | --here] [--timeout SECONDS] [--clean] [--isolated] [--no-wait] [--image NAME]
+                -- COMMAND...
        flow wait [M:]ID          (also: flow attach) follow a job container to completion
        flow cancel [M:]ID        stop and clean up a running job container
        flow log [M:]ID [-n N]    tail a job container's stdout/stderr log
@@ -12,6 +13,13 @@ usage: flow run --machine M [--slot S] [--threads N | --cpus SPEC] [--mem SIZE] 
 --isolated is for commits nobody has read yet (ci): the container gets neither the host's SSH keys nor its GitHub token,
 its dependency cache (<deps_cache>-ci, which may take over what the other has built, /opt/cf-installed, read-only) and its work tree (<slot directory>-ci) are not those of the jobs started by hand,
 and nothing an earlier job left in them is executed or followed by the host.
+
+--image runs the job in another image than the pool's, one the machine lists in machines.json under "images":
+  {NAME: {"image": TAG, "env": {...}, "network": docker network (default bridge), "hosts": {HOSTNAME: CONTAINER},
+          "commands": {COMMAND: what runs in its place, before its arguments}, "mask": [file of the image that is empty in the job]}}
+"hosts" gives a running container of the machine a name in the job, for a server the image's tools ask (a licence server).
+CPUs, memory, the slot and the commit are as for every job; the work tree is one of the image's own (<slot directory>-NAME),
+and the container has the image's variables, not the machine's, and neither SSH keys, GitHub token nor proxy.
 """
 import argparse
 import base64
@@ -303,7 +311,7 @@ def sweep_old():
             continue
         fin = parse_iso_ts(st.get("FinishedAt")) or parse_iso_ts(c.get("Created")) or 0
         if fin and now - fin > KEEP:
-            dkr(["rm", "-f", c["Id"]], timeout=30)
+            dkr(["rm", "-f", "-v", c["Id"]], timeout=30)     # -v: the volumes an image declares
             rid = ((c.get("Config") or {}).get("Labels") or {}).get("cf.id")
             if rid:
                 try:
@@ -473,11 +481,40 @@ def prepare_worktree(workdir, project, mirror, sha, clean, deps_cache, image, is
     cap_workdir(workdir, project)
     return tree
 
-def prepare_etc_overlay(image, workdir, uid, gid, user, home):
+def image_hosts(spec):
+    """--add-host for every name of "hosts": the address its container has on the job's network now."""
+    net, out = spec.get("network") or "bridge", []
+    for name, box in (spec.get("hosts") or {}).items():
+        r = dkr(["inspect", box])
+        c = (json.loads(r.stdout or "[]") if r.returncode == 0 else []) or [{}]
+        if not (c[0].get("State") or {}).get("Running"):
+            die(f"容器 {box} 没在运行，作业要用它提供的 {name}", 99)
+        ip = ((c[0].get("NetworkSettings") or {}).get("Networks") or {}).get(net, {}).get("IPAddress")
+        if not ip:
+            die(f"容器 {box} 不在 docker 网络 {net} 上", 99)
+        out += ["--add-host", f"{name}:{ip}"]
+    return out
+
+def image_mounts(spec, name):
+    """The commands an image needs wrapped, first in PATH as /opt/cf-bin, and its files that must have no effect."""
+    out = [x for f in spec.get("mask") or [] for x in ("-v", f"/dev/null:{f}:ro")]
+    if spec.get("commands"):
+        bindir = os.path.join(BASE, "etc", f"image-{name}-bin")
+        os.makedirs(bindir, exist_ok=True)
+        for cmd, does in spec["commands"].items():
+            path = os.path.join(bindir, cmd)
+            with open(path + ".tmp", "w") as f:
+                f.write(f'#!/bin/sh\nexec {does} "$@"\n')
+            os.chmod(path + ".tmp", 0o755)
+            os.replace(path + ".tmp", path)
+        out += ["-v", f"{bindir}:/opt/cf-bin:ro"]
+    return out
+
+def prepare_etc_overlay(image, workdir, uid, gid, user, home, key="base"):
     etc_dir = os.path.join(BASE, "etc")
     os.makedirs(etc_dir, exist_ok=True)
-    base_pw = os.path.join(etc_dir, "base.passwd")
-    base_gr = os.path.join(etc_dir, "base.group")
+    base_pw = os.path.join(etc_dir, f"{key}.passwd")
+    base_gr = os.path.join(etc_dir, f"{key}.group")
     if not os.path.isfile(base_pw) or not os.path.isfile(base_gr):
         pw = dkr(["run", "--rm", image, "cat", "/etc/passwd"], check=True).stdout
         gr = dkr(["run", "--rm", image, "cat", "/etc/group"], check=True).stdout
@@ -534,8 +571,17 @@ def op_start():
     m = REQ["mconf"]
     pool = pool_spec(m)
     image = pool["image"]
+    other = REQ.get("image") or ""
+    spec = (m.get("images") or {}).get(other) or {}
+    if other and not spec.get("image"):
+        die(f"这台机器没有登记镜像 {other}（可选：{'、'.join(m.get('images') or {}) or '无'}）", 99)
+    if other and REQ.get("isolated"):
+        die("--isolated 的作业只能用机器池的镜像", 99)
+    if other:
+        image = spec["image"]
     if dkr(["image", "inspect", image]).returncode != 0:
-        die(f"本机未构建 Docker 镜像 {image}（先跑 templates/pool/container/make-image.sh）", 99)
+        die(f"本机没有 Docker 镜像 {image}" + ("" if other else "（先跑 templates/pool/container/make-image.sh）"), 99)
+    hosts = image_hosts(spec)
 
     project, sha, repo = REQ["project"], REQ["commit"], REQ["repo"]
     proxy = m.get("proxy")
@@ -651,13 +697,15 @@ def op_start():
             slot_label = slot
         else:
             k = 0
-            while used_workdirs & {os.path.join(work_root, f"w{k}{x}") for x in ("", "-ci")}:
+            while used_workdirs & {os.path.join(work_root, f"w{k}{x}") for x in ("", "-ci", *(f"-{n}" for n in m.get("images") or {}))}:
                 k += 1
             workdir = os.path.join(work_root, f"w{k}")
             slot_label = f"w{k}"
         isolated = bool(REQ.get("isolated"))
         if isolated:
             workdir += "-ci"
+        elif other:
+            workdir += f"-{other}"
 
         jdump(resv_path, {"id": rid, "pid": os.getpid(), "at": time.time(), "cpus": cpus_spec,
                           "mem_bytes": req_mem, "gpu": gpu_req, "slot": slot_label, "workdir": workdir})
@@ -677,7 +725,7 @@ def op_start():
         home = os.path.join(workdir, ".home")
         only_dir(home)
         os.makedirs(home, exist_ok=True)
-        pw_file, gr_file = prepare_etc_overlay(image, workdir, uid, gid, user, home)
+        pw_file, gr_file = prepare_etc_overlay(image, workdir, uid, gid, user, home, f"image-{other}" if other else "base")
 
         argv = REQ["argv"]
         cmd_str = argv[0] if len(argv) == 1 else shlex.join(argv)
@@ -698,18 +746,23 @@ def op_start():
         }
         # A proxy on the host's loopback: a job by hand shares the host's network to reach it, an isolated one only gets the
         # proxy's socket file ("proxy_socket" of the machine), and goes direct when there is none.
+        if other:
+            proxy = None
         loopback = bool(proxy) and (proxy.startswith("127.") or proxy.startswith("localhost"))
         sock = os.path.expanduser(m.get("proxy_socket") or "") if isolated and loopback else ""
         if isolated and loopback and not sock:
             proxy = None
-        if isolated:
+        if isolated or other:
             del env["GIT_SSH_COMMAND"]
             env["GIT_TERMINAL_PROMPT"] = "0"
         if proxy:
             url = "http://" + proxy
             env.update({"http_proxy": url, "https_proxy": url, "HTTP_PROXY": url, "HTTPS_PROXY": url,
                         "no_proxy": "localhost,127.0.0.1,::1", "NO_PROXY": "localhost,127.0.0.1,::1"})
-        for ek, ev in (m.get("env") or {}).items():
+        for ek, ev in ((spec if other else m).get("env") or {}).items():
+            if other:
+                env[ek] = ("/opt/cf-bin:" if ek == "PATH" and spec.get("commands") else "") + str(ev)
+                continue
             val = str(ev).replace("~/", os.path.expanduser("~/"))
             if ek == "PATH" and "/opt/tools/bin" not in val:
                 val = "/opt/tools/bin:" + val
@@ -719,7 +772,7 @@ def op_start():
             "id": rid, "machine": REQ["machine"], "slot": slot_label, "project": project,
             "commit": sha, "cmd": cmd_str, "who": REQ["who"], "start": start_ts,
             "timeout": timeout_s, "cpus": cpus_spec, "threads": len(chosen_cpus),
-            "mem": fmt_gib(req_mem), "mem_bytes": req_mem, "gpu": gpu_req, "workdir": workdir,
+            "mem": fmt_gib(req_mem), "mem_bytes": req_mem, "gpu": gpu_req, "workdir": workdir, "image": other,
         }
         jdump(os.path.join(BASE, "meta", f"{rid}.json"), meta, mode=0o600)
 
@@ -743,6 +796,7 @@ def op_start():
             "-v", f"{deps_tools}:/opt/tools:ro",
             *(["-v", f"{built}:/opt/cf-installed:ro"] if isolated and os.path.isdir(built) else []),
             *(["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "65536"] if isolated else
+              ["--network", spec.get("network") or "bridge", *hosts, *image_mounts(spec, other)] if other else
               ["-v", f"{os.path.expanduser('~/.ssh')}:{SSH_MOUNT}:ro"]),
             "-v", f"{pw_file}:/etc/passwd:ro",
             "-v", f"{gr_file}:/etc/group:ro",
@@ -760,8 +814,9 @@ def op_start():
             "--label", f"cf.mem={fmt_gib(req_mem)}",
             "--label", f"cf.gpu={gpu_req}",
             "--label", f"cf.workdir={workdir}",
+            "--label", f"cf.image={other}",
         ]
-        if os.path.isfile(TOKEN_FILE) and not isolated:
+        if os.path.isfile(TOKEN_FILE) and not isolated and not other:
             run_args.extend(["-v", f"{TOKEN_FILE}:/run/cf-gh-token:ro"])
         if loopback and not isolated:
             run_args.extend(["--network", "host"])
@@ -950,6 +1005,8 @@ def colab_summarize(jdir, tail_n=40):
 
 def colab_op_start():
     m = REQ["mconf"]
+    if REQ.get("image"):
+        die("Colab 节点没有别的镜像", 99)
     project, sha, repo = REQ["project"], REQ["commit"], REQ["repo"]
     mirror = ensure_mirror_commit(project, repo, sha, proxy=m.get("proxy"))
     cdir = colab_dir()
@@ -1311,6 +1368,10 @@ def cmd_run(a):
         die(f"{a.machine} 不是可调度机器池节点（可选：{'、'.join(pool_machines(True))}）")
     project = CONF.get("projects", {}).get(a.project) or die(
         f"machines.json 里没有项目 {a.project}（有 {'、'.join(CONF.get('projects', {}))}）")
+    if a.image and a.image not in (m.get("images") or {}):
+        die(f"{a.machine} 没有登记镜像 {a.image}（可选：{'、'.join(m.get('images') or {}) or '无'}）")
+    if a.image and a.isolated:
+        die("--isolated 的作业只能用机器池的镜像")
     if not 0 < a.timeout <= TIMEOUT_MAX:
         die(f"--timeout 要在 1 到 {TIMEOUT_MAX} 秒之间")
     sha, mine = resolve(a, project["repo"])
@@ -1335,6 +1396,7 @@ def cmd_run(a):
         "timeout": a.timeout,
         "clean": a.clean,
         "isolated": a.isolated,
+        "image": a.image,
         "who": who(),
     }
     code, out = remote_call(a.machine, req, timeout=600)
@@ -1460,6 +1522,7 @@ def main():
     r.add_argument("--mem", help="容器内存上限（如 64GiB）")
     r.add_argument("--gpu", help="容器挂载的 GPU 编号（如 0 或 none）")
     r.add_argument("--platform", help="Docker 容器架构（如 linux/arm64 或 linux/amd64）")
+    r.add_argument("--image", help="用机器登记的另一个镜像（machines.json 的 images），如 eda")
     r.add_argument("--project", required=True)
     g = r.add_mutually_exclusive_group()
     g.add_argument("--commit")

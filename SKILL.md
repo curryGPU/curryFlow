@@ -80,6 +80,18 @@ curryPlan 机                收心跳、出"机器"页，每分钟自动同步�
 - **只动自己起的进程。** 结束进程只按自己记下的 PID，不用 `pkill -f` / `pgrep -f` 盲杀。
 - token、密码、机器 IP 不打印、不写日志、不进仓库。
 
+### 别的镜像（`flow run --image`）
+
+作业可以换用机器在 `machines.json` 的 `images` 里登记的镜像，核、内存、槽位、提交和排队照旧：
+
+```sh
+flow run --machine <机器> --image eda --threads 8 --mem 32GiB --project <项目> --here -- 'vcs -full64 -sverilog top.sv && ./simv'
+```
+
+- 登记项：`image`、`env`（作业只有这些变量，没有机器的 `env` 和代理）、`network`（本机的 docker 网络）、`hosts`（主机名 → 本机在跑的容器，
+  如许可证服务器）、`commands`（要包一层才能跑的命令）、`mask`（作业里要变成空文件的镜像文件）。
+- 工作树是镜像自己的一份（`<槽位目录>-<镜像名>`），容器里没有 SSH 钥匙和 GitHub token；没登记的镜像和 `--isolated` 会被拒绝。
+
 ## 持续集成（`ci`）
 
 `templates/pool/ci` 每分钟看配置里各仓库分支的新提交，按提交自己的 `ci/accept --list/--plan` 拆成作业，经 `flow run --isolated --no-wait`
