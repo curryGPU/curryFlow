@@ -46,7 +46,7 @@ TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/+-]{0,120}")
 SKIP = 77
 ACTIVE = ("waiting", "starting", "running")
 BAD = ("failed", "error", "cancelled", "blocked")
-TAIL = 40
+TAIL = 50
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x08\x0b-\x1f\x7f]")
 HIDE = [(re.compile(r"\b(?:gh[pousr]_|github_pat_|hf_|sk-)[A-Za-z0-9_-]{16,}"), "<token>"),
         (re.compile(r"(?i)\b(authorization: *\w+|[a-z_]*(?:token|password|secret)[a-z_]*[=:]) *\S+"), r"\1 <hidden>"),
@@ -151,6 +151,8 @@ class Repos:
                 subprocess.run(["git", "init", "-q", "--bare", path], check=True)
             if not self.has(name, sha):
                 self.git(name, "fetch", "-q", "--no-tags", url or self.projects[name]["repo"], f"+{sha}:refs/ci/{sha}")
+            else:                     # it came as the ancestor of another: a bundle needs its name
+                self.git(name, "update-ref", f"refs/ci/{sha}", sha)
 
     def has(self, name, sha):
         return run(["git", "-C", os.path.join(self.dir, name + ".git"), "cat-file", "-e", sha + "^{commit}"]).returncode == 0
@@ -203,18 +205,22 @@ class Repos:
 # Runs on the machine. The cache is writable by containers, so a file is only ever made under a new name, opened without
 # following a link, checked, and renamed; nothing here descends below the cache's own directory or runs git in it.
 SEED = r'''
-import hashlib, json, os, stat, sys, urllib.request
+import hashlib, json, os, stat, sys, time, urllib.error, urllib.request
 req = json.loads(sys.stdin.buffer.readline())
 base = os.path.expanduser(req["dir"])
 os.makedirs(base, exist_ok=True)
-def store(sha, chunks):
+def store(sha, chunks, size=0):
+    done, told = 0, time.time()
     tmp = os.path.join(base, ".tmp-ci-%s-%s" % (sha[:16], os.urandom(6).hex()))
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
     h = hashlib.sha256()
     try:
         with os.fdopen(fd, "wb") as f:
             for c in chunks:
-                f.write(c); h.update(c)
+                f.write(c); h.update(c); done += len(c)
+                if time.time() - told > 5:
+                    told = time.time()
+                    print("CI-AT", done, size, file=sys.stderr, flush=True)
         if h.hexdigest() != sha:
             sys.exit("the file is not %s" % sha[:16])
         os.rename(tmp, os.path.join(base, sha))
@@ -237,20 +243,59 @@ if req["op"] == "have":
             continue
         other = os.path.join(os.path.expanduser(req.get("from") or base), sha)
         if req.get("from") and regular(other):
-            store(sha, reader(open(other, "rb")))
+            store(sha, reader(open(other, "rb")), os.path.getsize(other))
         else:
             missing.append(sha)
     print(json.dumps(missing))
 elif req["op"] == "put":
-    store(req["sha"], reader(sys.stdin.buffer))
+    store(req["sha"], reader(sys.stdin.buffer), req.get("size", 0))
+elif req["op"] == "list":
+    print(json.dumps([n for n in os.listdir(base) if len(n) == 64 and regular(os.path.join(base, n))]))
 elif req["op"] == "url":
-    with urllib.request.urlopen(req["url"], timeout=120) as r:
-        store(req["sha"], reader(r))
+    # What an earlier attempt left is gone on with. 60 s without a byte end an attempt, no other time does.
+    part = os.path.join(base, ".tmp-ci-part-" + req["sha"])
+    if os.path.lexists(part) and not (regular(part) and os.lstat(part).st_nlink == 1):
+        os.unlink(part)
+    way = {"https": "http://" + req["proxy"], "http": "http://" + req["proxy"]} if req.get("proxy") else {}
+    h, done, told = hashlib.sha256(), 0, time.time()
+    with os.fdopen(os.open(part, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644), "r+b") as f:
+        for c in reader(f):
+            h.update(c); done += len(c)
+        ask = urllib.request.Request(req["url"], headers={"User-Agent": "curryflow-ci", **({"Range": "bytes=%d-" % done} if done else {})})
+        try:
+            r = urllib.request.build_opener(urllib.request.ProxyHandler(way)).open(ask, timeout=60)
+        except urllib.error.HTTPError as e:
+            r = None
+            if e.code != 416:          # 416: there is nothing behind what we have
+                sys.exit("HTTP %d" % e.code)
+        if r is not None:
+            if done and r.status != 206:
+                f.seek(0); f.truncate(); h, done = hashlib.sha256(), 0
+            size, mark = done + int(r.headers.get("Content-Length") or 0), (time.time(), done)
+            for c in iter(lambda: r.read1(1 << 20), b""):
+                f.write(c); h.update(c); done += len(c)
+                if time.time() - told > 5:
+                    told = time.time()
+                    print("CI-AT", done, size, file=sys.stderr, flush=True)
+                if time.time() - mark[0] > 30:
+                    if done - mark[1] < 6 << 20 and size - done > 4 << 20:      # a new connection often is a faster one
+                        sys.exit("slow, connects again at %d of %d bytes" % (done, size))
+                    mark = (time.time(), done)
+            if done < size:
+                sys.exit("cut off after %d of %d bytes" % (done, size))
+    if h.hexdigest() != req["sha"]:
+        os.unlink(part)
+        sys.exit("the file is not %s" % req["sha"][:16])
+    os.rename(part, os.path.join(base, req["sha"]))
 elif req["op"] == "get":
     fd = os.open(os.path.join(base, req["sha"]), os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as f:
+        done, told = 0, time.time()
         for c in reader(f):
-            sys.stdout.buffer.write(c)
+            sys.stdout.buffer.write(c); done += len(c)
+            if time.time() - told > 5:
+                told = time.time()
+                print("CI-AT", done, os.fstat(fd).st_size, file=sys.stderr, flush=True)
 '''
 
 
@@ -265,6 +310,7 @@ class Carrier:
     def __init__(self, conf, flow, repos, state):
         self.conf, self.flow, self.repos, self.dir = conf, flow, repos, os.path.join(state, "store")
         self.lock = threading.Lock()
+        self.files = collections.defaultdict(threading.Lock)      # one for each machine: a file at a time goes there
         os.makedirs(self.dir, exist_ok=True)
 
     def cache(self, machine):
@@ -272,22 +318,45 @@ class Carrier:
         main = m.get("deps_cache") or "~/deps/cache"
         return (main, None) if m.get("colab") else (main + "-ci", main)
 
-    def remote(self, machine, req, stdin=None, stdout=None, timeout=3600):
+    def remote(self, machine, req, stdin=None, stdout=None, stall=300, tell=lambda done, size: None):
+        """An operation of SEED on MACHINE, given up when nothing moves for STALL seconds. TELL hears how far a file is."""
         cmd = f"python3 -c {shlex.quote(SEED)}"
         argv = ["sh", "-c", cmd] if self.flow.local(machine) else [*self.flow.SSH, self.flow.route(machine), cmd]
         p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=stdout or subprocess.PIPE, stderr=subprocess.PIPE)
-        timer = threading.Timer(timeout, p.kill)
-        timer.start()
+        err, last, over = [], [time.monotonic()], threading.Event()
+
+        def watch():
+            while not over.wait(5):
+                if time.monotonic() - last[0] > stall:
+                    err.append(b"nothing moved for %d s" % stall)
+                    p.kill()
+                    return
+        threading.Thread(target=watch, daemon=True).start()
+
+        def listen():
+            for line in p.stderr:
+                m = re.fullmatch(rb"CI-AT (\d+) (\d+)\s*", line)
+                if m:
+                    last[0] = time.monotonic()
+                    tell(int(m.group(1)), int(m.group(2)))
+                else:
+                    err.append(line)
+        ear = threading.Thread(target=listen, daemon=True)
+        ear.start()
         try:
             with contextlib.suppress(BrokenPipeError):
                 p.stdin.write(json.dumps(req).encode() + b"\n")
                 if stdin:
                     shutil.copyfileobj(stdin, p.stdin, 1 << 20)
-            out, err = p.communicate()
+            with contextlib.suppress(BrokenPipeError):
+                p.stdin.close()
+            out = p.stdout.read() if p.stdout else b""
+            p.wait()
+            ear.join(5)
         finally:
-            timer.cancel()
+            over.set()
         if p.returncode:
-            raise Error(f"{machine}: {req['op']} {req.get('sha', '')[:12]}: {clean(err.decode(errors='replace').strip()[-200:])}")
+            raise Error(f"{machine}: {req['op']} {req.get('sha', '')[:12]}: {clean((b''.join(err).decode(errors='replace').strip().splitlines() or ['exit ' + str(p.returncode)])[-1])}")
         return out or b""
 
     def path(self, sha):
@@ -360,11 +429,11 @@ class Carrier:
         raise Error(f"{repo} {tag} {asset}: no redirect to its storage")
 
     def needs(self, project, sha, stages, given=(), dep=None):
-        """What the stages (the entry DEP alone, when given) take from deps.json, on Linux: (files anyone can load [sha256], private release assets
+        """What the stages (the entry DEP alone, when given) take from deps.json, on Linux: (files {sha256: source}, private release assets
         [(sha256, repo, tag, asset)], private commits [(entry, url, commit)]). Entries in GIVEN are not taken."""
         text = self.repos.show(project, sha, "deps.json")
         carry, nested = self.conf.get("carry") or [], self.conf.get("nested") or {}
-        public, assets, commits = set(), {}, {}
+        public, assets, commits = {}, {}, {}
 
         def walk(text, wanted, depth):
             try:
@@ -384,7 +453,7 @@ class Carrier:
                     gh = re.fullmatch(r"gh:([\w.-]+/[\w.-]+)@(.+)/([^/]+)", src)
                     git = re.fullmatch(r"git:(?:git@github\.com:|https://github\.com/)([\w.-]+/[\w.-]+?)(?:\.git)?@([0-9a-f]{40})", src)
                     if re.fullmatch(r"[0-9a-f]{64}", str(e.get("sha256"))):
-                        public.add(e["sha256"])
+                        public[e["sha256"]] = src
                         if gh and gh.group(1) in carry and TAG.fullmatch(gh.group(2)) and NAME.fullmatch(gh.group(3)):
                             assets[e["sha256"]] = gh.groups()
                     if git and git.group(1) in carry and NAME.fullmatch(n):
@@ -400,26 +469,70 @@ class Carrier:
         if text is not None:
             entry = json.loads(text)["deps"].get(dep) if dep else None
             walk(text, lambda e: e == entry if dep else set(e.get("stages") or []) & set(stages), 0)
-        return sorted(public), [(s, *a) for s, a in sorted(assets.items())], [(n, u, c) for (n, c), u in sorted(commits.items())]
+        return public, [(s, *a) for s, a in sorted(assets.items())], [(n, u, c) for (n, c), u in sorted(commits.items())]
 
-    def give(self, machine, job, given, artifacts):
-        """Everything the job takes, into MACHINE's cache. Returns the bundles its script imports."""
+    def load(self, machine, sha, address, tell):
+        """MACHINE loads a file itself, as often as an attempt brings it further. ADDRESS makes a new one each time: a
+        signed one is good for minutes only."""
+        at, before, fails = [0], -1, 0
+
+        def heard(done, size):
+            at[0] = done
+            tell(done, size)
+        while True:
+            try:
+                return self.remote(machine, {"op": "url", "dir": self.cache(machine)[0], "sha": sha, "url": address(),
+                                             "proxy": self.flow.machine_conf(machine).get("proxy")}, tell=heard)
+            except Error as e:
+                fails = fails + 1 if at[0] <= before else 0
+                if fails >= 3 or "is not" in str(e):
+                    raise
+                before = max(before, at[0])
+                time.sleep(5)
+
+    def stock(self, machine):
+        return set(json.loads(self.remote(machine, {"op": "list", "dir": self.cache(machine)[0]})))
+
+    def fill(self, machine, files, tell=lambda text: None):
+        """FILES ({sha256: address or (repo, tag, asset)}) into MACHINE's cache, from its own or from where they are."""
+        where, main = self.cache(machine)
+        for sha, src in files.items():
+            with self.files[machine]:
+                tell(f"fetches {src if isinstance(src, str) else src[2]}")
+                if json.loads(self.remote(machine, {"op": "have", "dir": where, "from": main, "shas": [sha]})):
+                    self.load(machine, sha, (lambda: src) if isinstance(src, str) else (lambda: self.signed_url(*src)),
+                              lambda done, size: tell(f"fetches {os.path.basename(src) if isinstance(src, str) else src[2]}, {done >> 20} of {size >> 20 or '?'} MB"))
+
+    def give(self, machine, job, given, artifacts, tell=lambda text: None):
+        """Everything the job takes, into MACHINE's cache. Returns the bundles its script imports. TELL hears what is on
+        its way."""
+        tell("reads deps.json")
         public, assets, commits = self.needs(job["project"], job["sha"], job["todo"], given, job["spec"].get("dep"))
         bundles = [(n, c, self.bundle(n, u, c)) for n, u, c in commits]
         where, main = self.cache(machine)
         shas = sorted({*public, *(b[2] for b in bundles), *artifacts})
-        out = self.remote(machine, {"op": "have", "dir": where, "from": main, "shas": shas}, timeout=1800)
-        missing = set(json.loads(out))
-        for asset in assets:
-            if asset[0] in missing:
-                self.remote(machine, {"op": "url", "dir": where, "sha": asset[0], "url": self.signed_url(*asset[1:])})
-        for s in [b[2] for b in bundles] + list(artifacts):
-            if s in missing:
+        far = lambda what: lambda done, size: tell(f"{what}, {done >> 20} of {size >> 20 or '?'} MB")
+        have = lambda some: set(json.loads(self.remote(machine, {"op": "have", "dir": where, "from": main, "shas": some},
+                                                       tell=far("copies from the machine's own cache"))))
+        missing = have(shas)
+        ways = [(a[0], a[3], a) for a in assets] + [(b[2], b[0], None) for b in bundles] + [(s, "result of another job", None) for s in artifacts]
+        for s, name, asset in ways:
+            if s not in missing:
+                continue
+            tell(f"{name}: waits for another file on its way there")
+            with self.files[machine]:
+                if not have([s]):
+                    continue
+                tell(f"fetches {name}")
+                if asset:
+                    self.load(machine, s, lambda: self.signed_url(*asset[1:]), far(f"fetches {name}"))
+                    continue
                 if not os.path.exists(self.path(s)):
                     raise Error(f"lost file {s}")
                 with open(self.path(s), "rb") as f:
-                    self.remote(machine, {"op": "put", "dir": where, "sha": s}, stdin=f)
+                    self.remote(machine, {"op": "put", "dir": where, "sha": s, "size": os.path.getsize(self.path(s))}, stdin=f, tell=far(f"sends {name}"))
                 os.utime(self.path(s))
+        tell("starts its container")
         return bundles
 
     def take(self, machine, sha):
@@ -515,7 +628,8 @@ ci_stage() {  # NAME LOG COMMAND...
     local s=$1 l=$2 t rc; shift 2
     [ $ci_stop = 0 ] || { ci_mark "$s" notrun 0; return 1; }
     t=$(date +%s); "$@"; rc=$?
-    case $rc in 0|77) ;; *) ci_bad=1; echo "CI-LOG $s"; tail -n 40 "$l" 2> /dev/null; echo CI-LOG-END ;; esac
+    case $rc in 0|77) ;; *) ci_bad=1; echo "CI-LOG $s"; tail -n 20 "$l" 2> /dev/null
+        head -n 30 "${l%.log}/summary.txt" 2> /dev/null; echo CI-LOG-END ;; esac
     ci_mark "$s" $rc $(( $(date +%s) - t )); return $rc
 }
 '''
@@ -599,6 +713,8 @@ class Service:
         self.busy = set()              # keys of jobs and nodes a thread of this process is at work for
         self.done = queue.Queue()      # what those threads bring back: functions the main thread calls
         self.workers = concurrent.futures.ThreadPoolExecutor(8)
+        self.stock = {}                # machine: (when looked, the files of its cache)
+        self.doing = {}                # what the thread of a job that starts is at
         self.sent = (None, 0)
         self.seen = {}                 # machine: jobs of the last flow ls
         self.online = True             # GitHub answered in this round
@@ -607,6 +723,8 @@ class Service:
     # -------- small things
 
     def save(self):
+        for _, j in self.jobs("starting"):
+            j["doing"] = self.doing.get(j["tag"])
         tmp = self.path + ".tmp"
         with open(tmp, "w") as f:
             json.dump(self.state, f, ensure_ascii=False, indent=1)
@@ -615,13 +733,14 @@ class Service:
         os.replace(tmp, self.path)
 
     def trouble(self, what, err=None):
-        """An error of the service itself: shown on the page until the same thing works again."""
+        """An error of the service itself: shown on the page until the same thing works again or was not tried for an hour."""
         if err is None:
             self.state["errors"].pop(what, None)
         else:
             if what not in self.state["errors"]:
                 log.warning("%s: %s", what, err)
-            self.state["errors"][what] = {"at": int(self.clock()), "text": clean(err)}
+            at = self.state["errors"].get(what, {}).get("at", int(self.clock()))
+            self.state["errors"][what] = {"at": at, "last": int(self.clock()), "text": clean(err)}
 
     @contextlib.contextmanager
     def guarded(self, what):
@@ -1059,6 +1178,42 @@ class Service:
                 out[m] = {"n": n if ours else 0, "slots": {**mine, **(ours if n > 0 else {})}, "own": set(mine)}
         return out
 
+    def near(self, p, j):
+        """Whether what the job takes is on the machine of place P already, but for "carry_mb" (no limit without it). What is
+        missing and can be had without this machine in between is fetched there for the next time."""
+        if p.get("carry_mb") is None:
+            return True
+        m = p["machine"]
+        at, stock = self.stock.get(m, (0, None))
+        if self.clock() - at > 300 and "stock:" + m not in self.busy:
+            def then(res, err):
+                self.trouble(f"cache of {m}", err)
+                self.stock[m] = (self.clock(), res if not err else stock)
+            self.later("stock:" + m, lambda: self.carrier.stock(m), then)
+            stock = self.stock.get(m, (0, None))[1]
+        if stock is None:
+            return False
+        inputs = set((j.get("inputs") or {}).values())
+        size = sum(next((a["size"] for a in self.state["artifacts"].values() if a["sha"] == s), 0) for s in inputs - stock)
+        given = {v[len("CURRYGPU_DEV_"):].lower().replace("_", "-") for v in j.get("inputs") or {}}
+        public, assets, _ = self.carrier.needs(j["project"], j["sha"], j["todo"], given, j["spec"].get("dep"))
+        private = {a[0]: a[1:] for a in assets}
+        missing = {s: private.get(s) or src for s, src in public.items() if s not in stock}
+        hosts = self.conf.get("public_hosts") or []
+        get = {s: x for s, x in missing.items() if isinstance(x, tuple) or any(x.startswith(f"https://{h}/") for h in hosts)}
+        key = "stock:" + m
+        if get and key not in self.busy and self.state["cool"].get(key, 0) <= self.clock():
+            log.info("%s: %d files on their way into its cache", m, len(get))
+
+            def filled(_, err):
+                self.doing.pop(key, None)
+                self.trouble(f"cache of {m}", err)
+                if err:
+                    self.state["cool"][key] = int(self.clock()) + 1800
+                self.stock.pop(m, None)
+            self.later(key, lambda: self.carrier.fill(m, get, lambda text: self.doing.__setitem__(key, text)), filled)
+        return not missing and size <= p["carry_mb"] << 20
+
     def order(self, r, j):
         return ({"commit": 0, "combined": 1, "nightly": 2}[r["kind"]], j["queued"], r["id"], r["jobs"].index(j))
 
@@ -1084,7 +1239,7 @@ class Service:
         rest = [x for x in todo if x[1]["name"] + str(x[0]["id"]) not in placed]
         # Of one kind, those that can only run here first.
         for r, j in sorted(rest, key=lambda x: (self.order(*x)[0], bool(x[1]["spec"].get("colab")), self.order(*x))):
-            spec, fits = j["spec"], []
+            spec, fits, far = j["spec"], [], None
             for m, room in rooms.items():
                 if spec.get("on") and m not in spec["on"]:
                     continue
@@ -1096,13 +1251,17 @@ class Service:
                         # The large slot of our own is for the jobs that need its memory, the others take it last.
                         mine = s in room["own"]
                         fits.append((m in j["avoid"], -warm, mine != (spec["mem"] > 60), gib(c.get("mem")), m, s))
+            for m in {f[4] for f in fits}:
+                with self.guarded(f"dependencies of {j['project']}"):
+                    if not self.near(next(p for p in self.conf["places"] if p["machine"] == m), j):
+                        fits, far = [f for f in fits if f[4] != m], m
             if fits:
                 m, s = min(fits)[4:]
                 rooms[m]["n"] -= s not in rooms[m]["own"]
                 rooms[m]["slots"].pop(s)
                 self.launch(r, j, m, s)
             else:
-                j["why"] = "waits for a free slot"
+                j["why"] = f"waits for a free slot ({far} lacks its files: {self.doing.get('stock:' + far, 'not fetched')})" if far else "waits for a free slot"
 
     def node_for(self, j):
         """A Colab node of ours that is idle, else one to start; None when there is none to have."""
@@ -1143,16 +1302,19 @@ class Service:
         given = {v[len("CURRYGPU_DEV_"):].lower().replace("_", "-") for v in job.get("inputs") or {}}
 
         def work():
+            tell = lambda text: self.doing.__setitem__(job["tag"], text)
             if fresh:
+                tell("starts the Colab node")
                 self.pool.new(machine)
             for sha in (job.get("inputs") or {}).values():      # made elsewhere: through here
                 a = next((a for a in list(self.state["artifacts"].values()) if a["sha"] == sha), None)
                 if a and a["machine"] != machine and not os.path.exists(self.carrier.path(sha)):
                     self.carrier.take(a["machine"], sha)
-            bundles = self.carrier.give(machine, job, given, list((job.get("inputs") or {}).values()))
+            bundles = self.carrier.give(machine, job, given, list((job.get("inputs") or {}).values()), tell)
             return self.pool.run(job, machine, slot, script(job, bundles, job.get("inputs") or {}))
 
         def then(res, err):
+            self.doing.pop(job["tag"], None)
             if j["state"] != "starting":
                 return
             if err:
@@ -1203,7 +1365,7 @@ class Service:
                 elif not st:
                     st = j["state"] if j["state"] != "passed" else "blocked"
                 x = {"state": st, "secs": v.get("secs") or 0, "where": v.get("where") or (j.get("place") or [""])[0], "job": j["name"]}
-                if st == "running" and j["state"] == "running":
+                if st in ("running", "starting") and st == j["state"]:
                     x["since"] = j["started"]
                 first = v.get("first")
                 if st == "failed":
@@ -1211,7 +1373,7 @@ class Service:
                 elif first:
                     x.update(tail=first["tail"], note="first try: " + first["note"])
                 else:
-                    x["note"] = v.get("note") or j.get("why") or j.get("note")
+                    x["note"] = v.get("note") or (self.doing.get(j["tag"]) or j.get("doing") if st == "starting" else j.get("why") or j.get("note"))
                 name = s if r["kind"] != "combined" and r["repo"] else j["name"] if len(j["stages"]) == 1 else f"{j['name']}: {s}"
                 old = out.get(name)
                 if old:
@@ -1245,6 +1407,7 @@ class Service:
         self.state["runs"] = keep[::-1]
         old = self.clock() - 14 * 86400
         self.state["artifacts"] = {k: a for k, a in self.state["artifacts"].items() if a["at"] > old}
+        self.state["errors"] = {k: e for k, e in self.state["errors"].items() if e.get("last", 0) > self.clock() - 3600}
         self.state["cool"] = {k: t for k, t in self.state["cool"].items() if t > self.clock()}
 
     def publish(self):
@@ -1394,10 +1557,13 @@ class Dry(Pool):
 
 
 class DryCarrier(Carrier):
-    def give(self, machine, job, given, artifacts):
+    def give(self, machine, job, given, artifacts, tell=None):
         return []
 
     def take(self, machine, sha):
+        pass
+
+    def fill(self, machine, files, tell=None):
         pass
 
 
@@ -1495,7 +1661,7 @@ def cmd_status(a, conf, flow, repos, state):
         what = f"{r['repo']} {r['branch']} {r['sha'][:9]} {r.get('subject', '')}" if r["repo"] else " ".join(f"{p}@{s[:9]}" for p, s in r["heads"].items())
         print(f"{r['id']} {r['kind']} {what}" + (f": {r['error']}" if r.get("error") else ""))
         for s, v in svc.stage_states(r).items():
-            print(f"   {s:<22} {v['state']:<10} {span(v['secs']):>6} {v['where']:<8} {v.get('note') or ''}")
+            print(f"   {s:<22} {v['state']:<10} {span(svc.clock() - v['since'] if v.get('since') else v['secs']):>6} {v['where']:<8} {v.get('note') or ''}")
             for line in (v.get("tail") or [])[-a.lines:] if v["state"] in ("failed", "flaky") else []:
                 print("      | " + line)
     for what, e in svc.state["errors"].items():

@@ -238,7 +238,7 @@ svg.sp line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-s
   function ciRun(r) {
     const stages = Object.entries(r.stages || {}), key = `ci-${r.id}`;
     const chips = stages.map(([n, v]) => { const [cls, word] = WORD[v.state] || ["", v.state];
-      const time = v.state === "running" && v.since ? " " + span(Date.now() / 1000 - v.since) : v.secs ? " " + span(v.secs) : "";
+      const time = v.since ? " " + span(Date.now() / 1000 - v.since) : v.secs ? " " + span(v.secs) : "";
       return `<span class="${cls}" title="${esc([v.where, v.note].filter(Boolean).join("："))}">${esc(n)} ${word}${time}</span>`; }).join("") +
       Object.entries(r.off || {}).map(([n, why]) => `<span class="no" title="${esc(why)}">${esc(n)} ${/^same as/.test(why) ? "没受影响" : why === "nightly" ? "夜里跑" : "不跑"}</span>`).join("");
     const logs = stages.filter(([, v]) => v.tail && v.tail.length).map(([n, v]) =>
