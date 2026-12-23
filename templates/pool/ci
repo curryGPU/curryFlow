@@ -260,24 +260,27 @@ class CI:
 
     def view(self):
         repos = {r: {"commit": self.state["heads"].get(r, "")[:9], "state": "green", "new": [], "known": [], "flaky": [], "parts": {}} for r in self.repos}
-        jobs = {}
+        jobs, told = {}, {}
         for name, job in self.jobs.items():
             s = self.state["jobs"][name]
             last, prev = s.get("last") or {}, s.get("prev") or {}
             old = {(k, b) for k, p in (prev.get("parts") or {}).items() for b in (p["bad"] or ["fails"]) if p["state"] == "fail"}
             for part, p in (last.get("parts") or {}).items():
-                r = repos.get(part.split("/")[0])
-                if not r:
-                    continue
-                r["parts"][part.split("/")[1]] = {**{k: p[k] for k in ("state", "secs", "tail")}, "job": name}
-                if p["state"] == "fail":
-                    r["state"] = "red"
-                    for b in p["bad"] or ["fails"]:
-                        r["known" if (part, b) in old else "new"].append([part.split("/")[1], b])
-                r["flaky"] += [[part.split("/")[1], b] for b in p["flaky"]]
+                if part not in told or told[part][0] < last["at"]:      # jobs that share a part: the newest one tells
+                    told[part] = (last["at"], name, p, old)
             jobs[name] = {"repos": job["repos"], "long": bool(job.get("long")), "phase": s.get("phase"), "began": s.get("began") if s.get("phase") else None,
                           "due": s.get("due"), "why": s.get("why"), "now": s.get("now"), "where": "/".join(s["place"][:2]) if s.get("phase") else None,
                           "last": {k: last.get(k) for k in ("at", "secs", "where")} if last else None}
+        for part, (_, name, p, old) in sorted(told.items()):
+            r, part_name = repos.get(part.split("/")[0]), part.split("/")[1]
+            if not r:
+                continue
+            r["parts"][part_name] = {**{k: p[k] for k in ("state", "secs", "tail")}, "job": name}
+            if p["state"] == "fail":
+                r["state"] = "red"
+                for b in p["bad"] or ["fails"]:
+                    r["known" if (part, b) in old else "new"].append([part_name, b])
+            r["flaky"] += [[part_name, b] for b in p["flaky"]]
         for r, v in repos.items():
             own = [j for j in jobs.values() if r in j["repos"]]
             v["busy"] = any(j["phase"] or j["due"] for j in own)
