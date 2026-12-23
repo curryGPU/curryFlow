@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """Continuous integration on the machine pool: a new commit becomes jobs of its ci/accept, placed with `flow run`.
 
-usage: ci serve            look for commits every minute and run them (what the launchd agent runs; one instance)
+usage: ci serve            look for commits every minute and run them (what the service runs; one instance)
        ci once             one round of the same, then wait for the launches it began
        ci plan [REPO]...   what the heads of now would run, where and when; starts nothing
        ci status           the last commits and the state of their stages
        ci release          stop the Colab nodes this program started that run no job
-       ci agent install|remove|status    the launchd agent of this user on this Mac
+       ci service install|remove|status  the systemd service of this user on this machine
 
 The configuration is ci.json beside machines.json. State is one file, <state>/state.json; the commits, the files
 carried to machines (<state>/store) and the log lie beside it. Everything there but the state can be deleted.
 
-A commit is not trusted. This program executes nothing of it on the machine it runs on, but ci/accept --list and --plan
-under sandbox-exec, without network, home directory or writable files. On the pool it runs with `flow run --isolated`:
+It runs on one machine of the pool (Linux, docker, the GitHub token of beat) that reaches the others over ssh. When
+`git pull` brings a new ci, flow or configuration it ends between two rounds, and the service starts the new one.
+
+A commit is not trusted. Of it nothing is executed on this machine but ci/accept --list and --plan, in a container
+without network, mounts or writable files. On the pool it runs with `flow run --isolated`:
 no SSH key, no token, its own work tree and dependency cache. What its deps.json takes from a private repository is
 fetched here, by hash, from the repositories named in "carry", and given to the machine as a file of that cache.
 """
@@ -22,6 +25,7 @@ import concurrent.futures
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import importlib.machinery
 import importlib.util
 import json
@@ -107,20 +111,51 @@ def load_flow():
 
 # ---------------------------------------------------------------- what a commit says
 
-SANDBOX = """(version 1)
-(deny default)
-(allow process-exec process-fork sysctl-read file-read-metadata)
-(allow file-read* (literal "/") (subpath "/System") (subpath "/usr/lib") (subpath (param "PY"))
-  (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random"))
-(allow file-write* (literal "/dev/null"))
-"""
+TOKEN_FILE = os.path.expanduser("~/.config/curryflow/github-token")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class GitHub:
+    """The API with the token this machine has for beat, through the machine's proxy."""
+
+    def __init__(self, proxy):
+        self.way = urllib.request.ProxyHandler({"https": "http://" + proxy} if proxy else {})
+
+    def call(self, path, data=None, accept="application/vnd.github+json"):
+        """The answer as JSON; an answer that sends elsewhere gives that address."""
+        try:
+            token = open(TOKEN_FILE).read().strip()
+        except OSError:
+            raise Error("no GitHub token on this machine")
+        req = urllib.request.Request(path if path.startswith("https://api.github.com/") else "https://api.github.com/" + path,
+                                     data=json.dumps(data).encode() if data is not None else None,
+                                     headers={"Authorization": f"Bearer {token}", "User-Agent": "curryflow-ci", "Accept": accept})
+        try:
+            with urllib.request.build_opener(self.way, NoRedirect).open(req, timeout=30) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308) and e.headers.get("Location"):
+                return e.headers["Location"]
+            raise Error(f"GitHub: HTTP {e.code}")
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            raise Error(f"GitHub: {type(e).__name__}")
+
+
+def github_name(url):
+    m = re.fullmatch(r"(?:git@github\.com:|https://github\.com/)([\w.-]+/[\w.-]+?)(?:\.git)?", url)
+    return m.group(1) if m else None
 
 
 class Repos:
     """The commits, in bare repositories of our own. No work tree: nothing of a commit is written here as a file."""
 
-    def __init__(self, conf, projects, state):
+    def __init__(self, conf, projects, state, github=None, image="curry-pool-24.04"):
         self.conf, self.projects, self.dir = conf, projects, os.path.join(state, "git")
+        self.github, self.image = github, image
         self.locks = collections.defaultdict(threading.Lock)
 
     def git(self, name, *args, timeout=300, ok=(0,)):
@@ -132,6 +167,10 @@ class Repos:
         return r.stdout
 
     def heads(self, name, branches):
+        repo = github_name(self.projects[name]["repo"])
+        if repo and self.github:
+            with contextlib.suppress(Error, KeyError, TypeError):       # then git asks
+                return {b: self.github.call(f"repos/{repo}/git/ref/heads/{b}")["object"]["sha"] for b in branches}
         r = run(["git", "ls-remote", self.projects[name]["repo"], *(f"refs/heads/{b}" for b in branches)], timeout=60,
                 env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=15"})
         if r.returncode:
@@ -171,17 +210,15 @@ class Repos:
         return ["./" + p if p.startswith("-") else p for p in out.split("\0") if p]
 
     def accept(self, name, sha, *args):
-        """The output of the commit's ci/accept ARGS, which runs in a sandbox."""
+        """The output of the commit's ci/accept ARGS, which runs in a container that has nothing."""
         text = self.show(name, sha, "ci/accept")
         if text is None:
             raise Error("this commit has no ci/accept")
-        if not os.path.exists("/usr/bin/sandbox-exec"):
-            raise Error("ci/accept --list needs sandbox-exec (macOS)")
-        python = os.path.realpath(sys.executable)
-        base = re.match(r".*?/(?:Cellar|CommandLineTools|Xcode\.app)(?=/)", python)
-        prefix = base.group(0) if base else os.path.realpath(sys.base_prefix)
-        r = run(["/usr/bin/sandbox-exec", "-D", f"PY={prefix}", "-p", SANDBOX, python, "-I", "-S", "-", *args],
-                timeout=20, input=text, env={"PATH": "/usr/bin:/bin", "PYTHONIOENCODING": "utf-8"}, cwd="/")
+        inner = "set -o pipefail; timeout -s KILL 20 python3 -I -S - \"$@\" 2> >(tail -c 2000 >&2) | head -c 300000"
+        r = run(["docker", "run", "--rm", "-i", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                 "--user", "65534:65534", "--memory", "512m", "--memory-swap", "512m", "--cpus", "1", "--pids-limit", "64", "--log-driver", "none",
+                 "-e", "HOME=/nonexistent", "-e", "PYTHONIOENCODING=utf-8", "-w", "/", self.image, "bash", "-c", inner, "accept", *args],
+                timeout=60, input=text)
         if r.returncode:
             raise Error(f"ci/accept {args[0]}: {(r.stderr.strip().splitlines() or ['exit ' + str(r.returncode)])[-1][:200]}")
         return r.stdout[:200000]
@@ -301,11 +338,6 @@ elif req["op"] == "get":
 '''
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
 class Carrier:
     """Files, named by their sha256, between this machine's store and the dependency caches of the machines."""
 
@@ -410,25 +442,14 @@ class Carrier:
 
     def signed_url(self, repo, tag, asset):
         """A release asset's address in GitHub's storage, good for some minutes: a machine loads it without a token."""
-        token = run(["gh", "auth", "token"]).stdout.strip()
-        if not token:
-            raise Error("gh auth token: not logged in")
-        head = {"Authorization": f"Bearer {token}", "User-Agent": "curryflow-ci"}
-        api = "https://api.github.com"
-        try:
-            with urllib.request.urlopen(urllib.request.Request(f"{api}/repos/{repo}/releases/tags/{tag}", headers=head), timeout=60) as r:
-                found = [a["url"] for a in json.load(r)["assets"] if a["name"] == asset]
-            if not found:
-                raise Error(f"{repo} {tag} has no asset {asset}")
-            req = urllib.request.Request(found[0], headers={**head, "Accept": "application/octet-stream"})
-            urllib.request.build_opener(NoRedirect).open(req, timeout=60)
-        except urllib.error.HTTPError as e:
-            if e.code in (301, 302, 303, 307, 308) and e.headers.get("Location"):
-                return e.headers["Location"]
-            raise Error(f"{repo} {tag} {asset}: HTTP {e.code}")
-        except (OSError, ValueError, KeyError) as e:
-            raise Error(f"{repo} {tag} {asset}: {type(e).__name__}")
-        raise Error(f"{repo} {tag} {asset}: no redirect to its storage")
+        call = self.repos.github.call
+        found = [x["url"] for x in call(f"repos/{repo}/releases/tags/{tag}")["assets"] if x["name"] == asset]
+        if not found:
+            raise Error(f"{repo} {tag} has no asset {asset}")
+        where = call(found[0], accept="application/octet-stream")
+        if not isinstance(where, str):
+            raise Error(f"{repo} {tag} {asset}: no redirect to its storage")
+        return where
 
     def needs(self, project, sha, stages, given=(), dep=None):
         """What the stages (the entry DEP alone, when given) take from deps.json, on Linux: (files {sha256: source}, private release assets
@@ -944,7 +965,7 @@ class Service:
             machines |= {p["machine"] for p in self.conf["places"]}
         nodes = self.state["nodes"]
         self.active = None
-        if nodes or any(j["spec"].get("colab") for j in wait):
+        if nodes or (self.conf.get("colab") or {}).get("nodes") and any(j["spec"].get("colab") for j in wait):
             with self.guarded("colab sessions"):
                 self.active = self.pool.sessions()
         if self.active is not None:
@@ -1480,16 +1501,18 @@ class Service:
         def work():
             ok = []
             for k, repo, sha, context, state, text, rid in todo[:40]:
-                m = re.search(r"[:/]([\w.-]+/[\w.-]+?)(?:\.git)?$", self.repos.projects[repo]["repo"])
-                r = run(["gh", "api", "-X", "POST", f"repos/{m.group(1)}/statuses/{sha}", "-f", f"state={state}", "-f", f"context={context}",
-                         "-f", f"description={text[:140]}", "--silent"], timeout=60)
-                if r.returncode:
+                try:
+                    self.repos.github.call(f"repos/{github_name(self.repos.projects[repo]['repo'])}/statuses/{sha}",
+                                           {"state": state, "context": context, "description": text[:140]})
+                except Error:
+                    if not ok:
+                        raise
                     break
                 ok.append((k, [rid, state, text]))
             return ok
 
         def then(ok, err):
-            self.trouble("GitHub statuses", err or (None if ok else "gh api: refused"))
+            self.trouble("GitHub statuses", err)
             self.state["posted"].update(ok or [])
         self.later("github", work, then)
 
@@ -1648,7 +1671,19 @@ def cmd_plan(a, conf, flow, repos, state):
 
 # ---------------------------------------------------------------- commands
 
+def version(config):
+    """What the service was started from; None while a file is not whole."""
+    try:
+        for p in (config, os.path.join(ROOT, "machines.json")):
+            json.load(open(p))
+        return [hashlib.sha256(open(p, "rb").read()).hexdigest() for p in (os.path.join(ROOT, "ci"), os.path.join(ROOT, "flow"), config,
+                                                                           os.path.join(ROOT, "machines.json"))]
+    except (OSError, ValueError):
+        return None
+
+
 def cmd_serve(a, conf, flow, repos, state):
+    started = version(a.config)
     lock = open(os.path.join(state, "lock"), "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1677,6 +1712,10 @@ def cmd_serve(a, conf, flow, repos, state):
             svc.save()
             return 0
         svc.drain(until)
+        if not svc.busy and version(a.config) not in (None, started):
+            log.info("a new version: starts again")
+            svc.save()
+            return 0
 
 
 def cmd_status(a, conf, flow, repos, state):
@@ -1698,7 +1737,7 @@ def cmd_release(a, conf, flow, repos, state):
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        die("ci serves: it gives nodes back itself (stop it first: ci agent remove)")
+        die("ci serves: it gives nodes back itself (stop it first: ci service remove)")
     svc = Service(conf, flow, repos, None, Pool(conf, flow, None), state, inline=True)
     used = {j["place"][0] for _, j in svc.jobs("starting", "running")}
     for n in list(svc.state["nodes"]):
@@ -1711,33 +1750,44 @@ def cmd_release(a, conf, flow, repos, state):
     return 0
 
 
-LABEL = "com.curryflow.ci"
+UNIT = "curryflow-ci.service"
 
 
-def cmd_agent(a, conf, flow, repos, state):
-    """Of the user, not of the system: the keychain with the Colab login and the SSH agent are the user's."""
-    import plistlib
-    path, me = os.path.expanduser(f"~/Library/LaunchAgents/{LABEL}.plist"), f"gui/{os.getuid()}"
+def cmd_service(a, conf, flow, repos, state):
+    path = os.path.expanduser(f"~/.config/systemd/user/{UNIT}")
+    ctl = lambda *x: subprocess.run(["systemctl", "--user", *x], capture_output=True, text=True)
     if a.what == "install":
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "wb") as f:
-            plistlib.dump({"Label": LABEL, "ProgramArguments": [sys.executable, os.path.join(ROOT, "ci"), "serve"], "WorkingDirectory": ROOT,
-                           "EnvironmentVariables": {"PATH": os.path.expanduser("~/.local/bin") + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"},
-                           "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 60, "ProcessType": "Background",
-                           "StandardOutPath": "/dev/null", "StandardErrorPath": "/dev/null"}, f)
-        subprocess.run(["launchctl", "bootout", f"{me}/{LABEL}"], capture_output=True)
-        r = subprocess.run(["launchctl", "bootstrap", me, path])
-        print(f"{LABEL}: " + ("installed" if r.returncode == 0 else "launchctl bootstrap failed"))
+        with open(path, "w") as f:
+            f.write(f"""[Unit]
+Description=curryFlow continuous integration
+After=network-online.target docker.service
+
+[Service]
+ExecStart={sys.executable} {os.path.join(ROOT, "ci")} serve
+WorkingDirectory={ROOT}
+Environment=PYTHONDONTWRITEBYTECODE=1 PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=always
+RestartSec=20
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=default.target
+""")
+        linger = subprocess.run(["loginctl", "enable-linger"], capture_output=True).returncode == 0
+        ctl("daemon-reload")
+        r = ctl("enable", "--now", UNIT)
+        print(f"{UNIT}: " + ("installed" if r.returncode == 0 else r.stderr.strip()) + ("" if linger else "; no lingering: it ends with the login"))
         return r.returncode
     if a.what == "remove":
-        subprocess.run(["launchctl", "bootout", f"{me}/{LABEL}"], capture_output=True)
+        ctl("disable", "--now", UNIT)
         with contextlib.suppress(FileNotFoundError):
             os.unlink(path)
-        print(f"{LABEL}: removed; jobs that run go on, ci release gives idle Colab nodes back")
+        ctl("daemon-reload")
+        print(f"{UNIT}: removed; jobs that run go on, ci release gives idle Colab nodes back")
         return 0
-    r = subprocess.run(["launchctl", "print", f"{me}/{LABEL}"], capture_output=True, text=True)
-    m = re.search(r"^\s*state = (.*)$", r.stdout, re.M)
-    print(f"{LABEL}: {m.group(1) if m else 'not loaded'}")
+    print(f"{UNIT}: {ctl('is-active', UNIT).stdout.strip()}, {ctl('is-enabled', UNIT).stdout.strip() or 'not installed'}")
     return 0
 
 
@@ -1758,7 +1808,7 @@ def main():
     s = sub.add_parser("status")
     s.add_argument("-n", type=int, default=12)
     s.add_argument("--lines", type=int, default=10)
-    sub.add_parser("agent").add_argument("what", choices=["install", "remove", "status"])
+    sub.add_parser("service").add_argument("what", choices=["install", "remove", "status"])
     a = ap.parse_args()
     if not os.path.exists(a.config):
         die(f"no configuration {a.config}")
@@ -1771,9 +1821,10 @@ def main():
     if unknown:
         die(f"machines.json has no {', '.join(unknown)}")
     logging.basicConfig(level=logging.WARNING if a.cmd in ("plan", "status") else logging.INFO, format="ci: %(message)s")
-    repos = Repos(conf, flow.CONF["projects"], state)
+    here = flow.CONF["machines"].get(flow.LAUNCHER) or {}
+    repos = Repos(conf, flow.CONF["projects"], state, GitHub(here.get("proxy")), (here.get("pool") or {}).get("image") or "curry-pool-24.04")
     return {"serve": cmd_serve, "once": cmd_serve, "plan": cmd_plan, "status": cmd_status, "release": cmd_release,
-            "agent": cmd_agent}[a.cmd](a, conf, flow, repos, state)
+            "service": cmd_service}[a.cmd](a, conf, flow, repos, state)
 
 
 if __name__ == "__main__":
