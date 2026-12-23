@@ -179,7 +179,10 @@ class CI:
                 continue
             s["id"] = j["id"]
             if j.get("reason") == "cancelled":
-                self.finish(name, {}, [], "cancelled by hand")
+                # It says nothing of the commits: what was known stays, and it runs again when they move or with `ci run`.
+                log.info("%s: cancelled by hand", name)
+                s.update(phase=None, lost=0, now=None, force=None, due=None, why="cancelled by hand",
+                         last={"parts": {}, "at": int(time.time()), "secs": 0, "where": "/".join(s["place"][:2]), **(s.get("last") or {}), "commits": s["commits"]})
             elif s["phase"] == "fetch" and j.get("reason"):
                 if j["code"] == 0:
                     # What another machine has built already is copied, not built again: the lines "NEED KEY" of the log.
@@ -400,7 +403,7 @@ def status(ci, only):
                 print(f"    {p:<18} {y['state']:<6} {span(y['secs']):<5} {' '.join(y['with'] or [])}" + "".join("\n        " + t for t in y["tail"]))
     for n, j in v["jobs"].items():
         last = f"last {span(j['last']['secs'])} on {j['last']['where']}, {span(time.time() - j['last']['at'])} ago" if j["last"] else "never ran"
-        now = f"{j['phase']} on {j['where']} for {span(time.time() - j['began'])} {j['now'] or ''}" if j["phase"] else f"waits {j['why'] or ''}" if j["due"] else "nothing new"
+        now = f"{j['phase']} on {j['where']} for {span(time.time() - j['began'])} {j['now'] or ''}" if j["phase"] else f"waits {j['why'] or ''}" if j["due"] else "nothing new" + (f" ({j['why']})" if j["why"] else "")
         print(f"  {n:<12} {now}; {last}")
     for what, e in v["errors"].items():
         print(f"trouble: {what}: {e['text']}")
