@@ -10,7 +10,7 @@ usage: flow run --machine M [--slot S] [--threads N | --cpus SPEC] [--mem SIZE] 
        flow ls [--machine M]...  list running/recent job containers and host alerts across the pool
 
 --isolated is for commits nobody has read yet (ci): the container gets neither the host's SSH keys nor its GitHub token,
-its dependency cache (<deps_cache>-ci) and its work tree (<slot directory>-ci) are not those of the jobs started by hand,
+its dependency cache (<deps_cache>-ci, which may take over what the other has built, /opt/cf-installed, read-only) and its work tree (<slot directory>-ci) are not those of the jobs started by hand,
 and nothing an earlier job left in them is executed or followed by the host.
 """
 import argparse
@@ -665,6 +665,7 @@ def op_start():
     try:
         deps_cache = os.path.expanduser(m["deps_cache"]) if m.get("deps_cache") else os.path.expanduser("~/deps/cache")
         deps_tools = os.path.expanduser(m.get("deps_tools") or os.path.join(os.path.dirname(deps_cache), "tools"))
+        built = os.path.join(deps_cache, "installed")
         if isolated:
             deps_cache += "-ci"
         os.makedirs(deps_cache, exist_ok=True)
@@ -740,6 +741,7 @@ def op_start():
             "-v", f"{workdir}:{workdir}",
             "-v", f"{deps_cache}:{deps_cache}",
             "-v", f"{deps_tools}:/opt/tools:ro",
+            *(["-v", f"{built}:/opt/cf-installed:ro"] if isolated and os.path.isdir(built) else []),
             *(["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "65536"] if isolated else
               ["-v", f"{os.path.expanduser('~/.ssh')}:{SSH_MOUNT}:ro"]),
             "-v", f"{pw_file}:/etc/passwd:ro",

@@ -250,7 +250,9 @@ if req["op"] == "have":
 elif req["op"] == "put":
     store(req["sha"], reader(sys.stdin.buffer), req.get("size", 0))
 elif req["op"] == "list":
-    print(json.dumps([n for n in os.listdir(base) if len(n) == 64 and regular(os.path.join(base, n))]))
+    built = [d for b in (base, os.path.expanduser(req.get("from") or base)) for d in [os.path.join(b, "installed")] if os.path.isdir(d)]
+    print(json.dumps([n for n in os.listdir(base) if len(n) == 64 and regular(os.path.join(base, n))] + [
+        n for d in built for n in os.listdir(d) if os.path.isdir(os.path.join(d, n)) and any(x.startswith(".ready-") for x in os.listdir(os.path.join(d, n)))]))
 elif req["op"] == "url":
     # What an earlier attempt left is gone on with. 60 s without a byte end an attempt, no other time does.
     part = os.path.join(base, ".tmp-ci-part-" + req["sha"])
@@ -491,7 +493,7 @@ class Carrier:
                 time.sleep(5)
 
     def stock(self, machine):
-        return set(json.loads(self.remote(machine, {"op": "list", "dir": self.cache(machine)[0]})))
+        return set(json.loads(self.remote(machine, {"op": "list", "dir": self.cache(machine)[0], "from": self.cache(machine)[1]})))
 
     def fill(self, machine, files, tell=lambda text: None):
         """FILES ({sha256: address or (repo, tag, asset)}) into MACHINE's cache, from its own or from where they are."""
@@ -613,6 +615,15 @@ ci_git() {  # ENTRY COMMIT FILE: a private commit deps.json names, where tools/p
       git -c safe.directory='*' --git-dir "$r" cat-file -e "$2^{commit}" 2> /dev/null ||
         git -c safe.directory='*' --git-dir "$r" fetch -q "$CF_DEPS_CACHE/$3" "+refs/ci/$2:refs/ci/$2" ) 9> "$CF_DEPS_CACHE/locks/$1.lock"
 }
+ci_have() {  # ENTRY ID16: what the machine's own cache holds built of an entry that takes long to build
+    local d t
+    for d in /opt/cf-installed/$1-$2-*; do
+        t=$CF_DEPS_CACHE/installed/${d##*/}
+        compgen -G "$d/.ready-*" > /dev/null && ! compgen -G "$t/.ready-*" > /dev/null || continue
+        mkdir -p "$CF_DEPS_CACHE/installed" "$CF_DEPS_CACHE/locks"
+        ( flock 9; rm -rf "$t" "$t.new"; cp -a "$d" "$t.new" && mv "$t.new" "$t" ) 9> "$CF_DEPS_CACHE/locks/$1.lock"
+    done
+}
 ci_in() {  # NAME FILE: another job's result, in $OUT_CI/NAME
     [ "$(sha256sum < "$CF_DEPS_CACHE/$2" | cut -c1-64)" = "$2" ] && mkdir -p "$OUT_CI/$1" && tar -xzf "$CF_DEPS_CACHE/$2" -C "$OUT_CI/$1"
 }
@@ -659,11 +670,13 @@ subprocess.run(["bash", "-c", e.get("check", "true")], cwd=out, env=env, check=T
 '''
 
 
-def script(job, bundles, inputs):
+def script(job, bundles, inputs, slow=()):
     """The command of a job: its inputs, its stages one after the other, its result."""
     q, s = shlex.quote, [f"# {job['project']} {' '.join(job['todo'])}", PRELUDE]
     for name, commit, sha in bundles:
         s.append(f"ci_git {q(name)} {commit} {sha} || exit 98")
+        if name in slow and name != job["spec"].get("dep"):
+            s.append(f"ci_have {q(name)} {commit[:16]}")
     for var, sha in inputs.items():
         s.append(f"ci_in {q(var)} {sha} || exit 98; export {var}=$OUT_CI/{q(var)}")
     if job.get("shard"):
@@ -1201,7 +1214,7 @@ class Service:
         inputs = set((j.get("inputs") or {}).values())
         size = sum(next((a["size"] for a in self.state["artifacts"].values() if a["sha"] == s), 0) for s in inputs - stock)
         given = {v[len("CURRYGPU_DEV_"):].lower().replace("_", "-") for v in j.get("inputs") or {}}
-        public, assets, _ = self.carrier.needs(j["project"], j["sha"], j["todo"], given, j["spec"].get("dep"))
+        public, assets, commits = self.carrier.needs(j["project"], j["sha"], j["todo"], given, j["spec"].get("dep"))
         private = {a[0]: a[1:] for a in assets}
         missing = {s: private.get(s) or src for s, src in public.items() if s not in stock}
         hosts = self.conf.get("public_hosts") or []
@@ -1217,7 +1230,10 @@ class Service:
                     self.state["cool"][key] = int(self.clock()) + 1800
                 self.stock.pop(m, None)
             self.later(key, lambda: self.carrier.fill(m, get, lambda text: self.doing.__setitem__(key, text)), filled)
-        return not missing and size <= p["carry_mb"] << 20
+        # An entry that takes long to build ("nested") is not built on such a machine for the first time.
+        slow = [n for n, _, c in commits if n in (self.conf.get("nested") or {}) and n != j["spec"].get("dep") and
+                not any(x.startswith(f"{n}-{c[:16]}-") for x in stock)]
+        return not missing and not slow and size <= p["carry_mb"] << 20
 
     def order(self, r, j):
         return ({"commit": 0, "combined": 1, "nightly": 2}[r["kind"]], j["queued"], r["id"], r["jobs"].index(j))
@@ -1316,7 +1332,7 @@ class Service:
                 if a and a["machine"] != machine and not os.path.exists(self.carrier.path(sha)):
                     self.carrier.take(a["machine"], sha)
             bundles = self.carrier.give(machine, job, given, list((job.get("inputs") or {}).values()), tell)
-            return self.pool.run(job, machine, slot, script(job, bundles, job.get("inputs") or {}))
+            return self.pool.run(job, machine, slot, script(job, bundles, job.get("inputs") or {}, self.conf.get("nested") or ()))
 
         def then(res, err):
             self.doing.pop(job["tag"], None)
