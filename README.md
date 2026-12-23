@@ -2,13 +2,14 @@
 
 零远端常驻守护进程（Zero Daemon）、基于 `SSH + flock + Docker cgroup` 的拓扑感知多机作业调度器、分阶段项目验收框架（`ci/accept`），以及与代码仓库自动保持同源的工程文档与机器监控站点（`curryPlan`）。
 
-**中文** | [English](README_EN.md)
+**中文** | [English](README_EN.md) | [官网 currygpu.com](https://currygpu.com) | [知乎专栏](https://www.zhihu.com/column/c_2045062272595318728)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Version: v0.2.0](https://img.shields.io/badge/Version-v0.2.0-008080.svg)](VERSION)
 [![Runtime: Pure Docker](https://img.shields.io/badge/Runtime-Pure%20Docker%20(Zero%20Daemon)-2496ED.svg)](templates/pool/flow)
 [![Topology: NUMA & L3](https://img.shields.io/badge/Topology-NUMA%20%7C%20L3%20CCD%20%7C%20Cores-orange.svg)](templates/pool/beat)
-[![Workflow: Agent Ready](https://img.shields.io/badge/Agent-SKILL.md%20Ready-6f42c1.svg)](SKILL.md)
+[![Website: currygpu.com](https://img.shields.io/badge/Website-currygpu.com-1D428A.svg)](https://currygpu.com)
+[![Zhihu: Column](https://img.shields.io/badge/Zhihu-%E7%9F%A5%E4%B9%8E%E4%B8%93%E6%A0%8F-0066FF.svg)](https://www.zhihu.com/column/c_2045062272595318728)
 
 ---
 
@@ -225,6 +226,13 @@ chmod +x ./ci/accept ./tools/publish-docs
 
 1. 提交前请在仓库根目录运行 `./ci/accept`，确保文档校验、脚本语法与隐私扫描全部通过。
 2. 请勿在提交、示例配置或测试数据中包含任何真实服务器 IP、私有域名、SSH 主机名、本地用户名路径、内部项目代号或访问令牌。
+
+---
+
+## 相关链接
+
+- **项目官网**：[https://currygpu.com](https://currygpu.com)
+- **知乎技术专栏**：[https://www.zhihu.com/column/c_2045062272595318728](https://www.zhihu.com/column/c_2045062272595318728)
 
 ---
 
