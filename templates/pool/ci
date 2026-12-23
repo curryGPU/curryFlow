@@ -296,7 +296,7 @@ class CI:
             v["busy"] = any(j["phase"] or j["due"] for j in own)
             if v["state"] == "green" and not v["parts"]:
                 v["state"] = "none"
-        return {"at": int(time.time()), "repos": repos, "jobs": jobs, "errors": self.state["errors"]}
+        return {"at": int(time.time()), "repos": repos, "jobs": jobs, "errors": self.state["errors"], "notes": self.conf.get("notes", [])}
 
     def publish(self):
         if self.conf.get("page") is False:
@@ -353,6 +353,8 @@ def serve(ci):
 
 def status(ci, only):
     v = ci.view()
+    for text in v["notes"]:
+        print(f"note: {text}")
     for r, x in v["repos"].items():
         if only and r not in only:
             continue
