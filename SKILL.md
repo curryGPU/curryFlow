@@ -94,6 +94,37 @@ flow run --machine <机器> --image eda --threads 8 --mem 32GiB --project <项�
 
 ## 持续集成（`ci`）
 
+`templates/pool/ci` 每分钟看各仓库的 main（个别仓库可以在 `ci.json` 的 `branches` 里换一条分支），一个作业测的仓库里有新提交就排一次，没变的不重跑。
+两条队：每次推送的快检查先排，标 `long` 的长作业用剩下的空位在后台一直跑最新的 main。发版取长作业已经全绿的提交，不再跑什么。
+
+- `ci.json`：作业名 → 测哪些仓库、脚本（`ci-jobs/`）、可以放哪（`机器/槽位[:线程:内存]`）。`keep_free` 是每台机器给手工作业留的槽位数；专用槽位只给它的 `owner`。
+- 每个作业在槽位里跑两步：`fetch` 带钥匙，检出仓库、填依赖缓存；然后不带钥匙跑测试（`flow run --isolated`，工作树是 `<槽位目录>-ci`）。
+- 脚本用 `stage [-r] 仓库 名字 命令…` 报结果：没过的测试逐个报名字；`-r` 是失败重跑一次，第二次过的算时好时坏。页面先列上次没有的失败。
+- 只测自己团队的 main：`fetch` 带着钥匙跑仓库的 `tools/provision`，作业写的是手工作业也用的缓存。不要把它指到外人的分支或 PR。
+
+它在一台常开的 Linux 机器上作为 systemd 用户服务运行：那台机器要能 ssh 到其他场地和 curryPlan 机，有 docker。推 machines 仓库就是部署，
+`beat` 拉下来后服务自己换成新的。
+
+```sh
+ci status [仓库]     # 每个仓库一行；给出仓库名时列各阶段和日志末尾
+ci run 作业          # 没有新提交也再跑一次
+ci log 作业 -n 400
+```
+
+### 别的镜像（`flow run --image`）
+
+作业可以换用机器在 `machines.json` 的 `images` 里登记的镜像，核、内存、槽位、提交和排队照旧：
+
+```sh
+flow run --machine <机器> --image eda --threads 8 --mem 32GiB --project <项目> --here -- 'vcs -full64 -sverilog top.sv && ./simv'
+```
+
+- 登记项：`image`、`env`（作业只有这些变量，没有机器的 `env` 和代理）、`network`（本机的 docker 网络）、`hosts`（主机名 → 本机在跑的容器，
+  如许可证服务器）、`commands`（要包一层才能跑的命令）、`mask`（作业里要变成空文件的镜像文件）。
+- 工作树是镜像自己的一份（`<槽位目录>-<镜像名>`），容器里没有 SSH 钥匙和 GitHub token；没登记的镜像和 `--isolated` 会被拒绝。
+
+## 持续集成（`ci`）
+
 `templates/pool/ci` 每分钟看配置里各仓库分支的新提交，按提交自己的 `ci/accept --list/--plan` 拆成作业，经 `flow run --isolated --no-wait`
 放到配置准许的槽位；再把几个仓库的 main 互相用候选跑一遍（`combined`），夜里跑全部阶段。配置是 machines 仓库里的 `ci.json`，
 在机器池里一台常开的 Linux 机器上作为 systemd 用户服务运行：那台机器要能 ssh 到其他场地和 curryPlan 机，有 docker 和

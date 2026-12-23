@@ -62,7 +62,7 @@ svg.sp line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-s
 /* continuous integration: a commit a line, a stage a chip */
 .ci { display: grid; gap: 10px; }
 .ci .run { padding: 8px 0; border-top: 1px solid var(--line); }
-.ci h3 + .run { border: 0; padding-top: 2px; }
+.ci .run:first-child { border: 0; padding-top: 2px; }
 .ci .what { display: flex; gap: 8px; align-items: baseline; font-size: 13px; min-width: 0; }
 .ci .what > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .ci .what .r { margin-left: auto; font-size: 12px; color: var(--ink-3); white-space: nowrap; }
@@ -73,6 +73,9 @@ svg.sp line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-s
 .ci .st .bad { background: var(--warn); border-color: var(--warn); color: var(--surface); font-weight: 600; }
 .ci .st .flaky { border-color: var(--warn); color: var(--warn); font-weight: 600; }
 .ci .st .no { color: var(--ink-3); border-style: dashed; }
+.ci .new { margin: 6px 0 0; padding-left: 20px; font-size: 13px; color: var(--warn); }
+.ci details ul { margin: 6px 0 0; padding-left: 20px; font-size: 13px; }
+.ci .what .st { margin: 0; }
 .ci pre { margin: 6px 0 0; padding: 8px 10px; max-height: 320px; overflow: auto; background: var(--sunk); border-radius: 6px; font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 760px) {
   .ov .hd { display: none; }
@@ -233,32 +236,27 @@ svg.sp line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-s
     $("alerts").innerHTML = !all.length ? "" :
       `<table class="t">${head(["机器", "什么", "情况", "从"])}${all.map((a) => row([esc(a.machine), `<span class="v off">${esc(a.what)}</span>`, esc(a.text), ago(a.since)])).join("")}</table>`;
   }
-  // What `ci` knows: per repository the last commits, then the combined check and the nightly runs.
-  const WORD = { passed: ["ok", "✓"], flaky: ["flaky", "时好时坏"], failed: ["bad", "✗"], error: ["bad", "没跑起来"], cancelled: ["bad", "被取消"], blocked: ["no", "没跑到"],
-    running: ["go", "在跑"], starting: ["go", "启动中"], waiting: ["", "排队"], superseded: ["no", "被新提交取代"], skipped: ["no", "不适用"] };
+  // What `ci` knows: a line a repository, then what fails and did not at the run before, then the rest.
   const since = (t) => span(Date.now() / 1000 - t) + "前";
-  function ciRun(r) {
-    const stages = Object.entries(r.stages || {}), key = `ci-${r.id}`;
-    const chips = stages.map(([n, v]) => { const [cls, word] = WORD[v.state] || ["", v.state];
-      const time = v.since ? " " + span(Date.now() / 1000 - v.since) : v.secs ? " " + span(v.secs) : "";
-      return `<span class="${cls}" title="${esc([v.where, v.note].filter(Boolean).join("："))}">${esc(n)} ${word}${time}</span>`; }).join("") +
-      Object.entries(r.off || {}).map(([n, why]) => `<span class="no" title="${esc(why)}">${esc(n)} ${/^same as/.test(why) ? "没受影响" : why === "nightly" ? "夜里跑" : "不跑"}</span>`).join("");
-    const logs = stages.filter(([, v]) => v.tail && v.tail.length).map(([n, v]) =>
-      `<details class="more" data-k="${key}-${esc(n)}"><summary>${esc(n)}${v.state === "flaky" ? " 第一次失败" : v.state === "failed" ? " 失败" : " 上一次失败"}的最后几行${v.where ? `（${esc(v.where)}）` : ""}</summary><pre>${esc(v.tail.join("\n"))}</pre></details>`).join("");
-    const what = r.repo ? `<span class="mono">${esc(r.sha.slice(0, 9))}</span><span title="${esc(r.subject)}">${esc(r.subject)}</span>`
-      : `<span>${r.kind === "nightly" ? "夜间" : "提交后"}</span><span class="mono">${Object.entries(r.heads || {}).map(([p, h]) => esc(p) + " " + esc(h.slice(0, 7))).join(" · ")}</span>`;
-    return `<div class="run"><div class="what">${what}<span class="r">${r.repo && r.kind === "nightly" ? "夜间 · " : ""}${r.repo && r.branch !== "main" ? esc(r.branch) + " · " : ""}${since(r.at)}${r.end ? "，用了 " + span(r.end - r.at) : ""}</span></div>
-      ${r.error ? `<p class="stale" style="margin:6px 0 0;font-size:13px">${esc(r.error)}</p>` : ""}<div class="st">${chips}</div>${logs}</div>`;
+  function ciRepo([name, r]) {
+    const [cls, word] = { green: ["ok", "绿"], red: ["bad", "红"], none: ["no", "还没跑过"] }[r.state], list = (xs) => xs.map(([p, b]) => `<li>${esc(p)}：<span class="mono">${esc(b)}</span></li>`).join("");
+    const parts = Object.entries(r.parts), fold = (key, title, body) => body ? `<details class="more" data-k="ci-${esc(name)}-${key}"><summary>${title}</summary>${body}</details>` : "";
+    return `<div class="run"><div class="what"><b>${esc(name)}</b><span class="st"><span class="${cls}">${word}</span>${r.busy ? '<span class="go">在跑</span>' : ""}</span><span class="r mono">${esc(r.commit)}</span></div>
+      ${r.new.length ? `<ul class="new">${list(r.new)}</ul>` : ""}
+      ${fold("known", `上次就有的失败 ${r.known.length} 个`, r.known.length && `<ul>${list(r.known)}</ul>`)}${fold("flaky", `时好时坏 ${r.flaky.length} 个`, r.flaky.length && `<ul>${list(r.flaky)}</ul>`)}
+      ${fold("parts", "各阶段", parts.length && `<div class="st">${parts.map(([p, x]) => `<span class="${{ ok: "ok", fail: "bad", flaky: "flaky" }[x.state] || "no"}" title="${esc(x.job)}">${esc(p)} ${x.state === "skip" ? "不适用" : span(x.secs)}</span>`).join("")}</div>
+        ${parts.filter(([, x]) => x.tail.length).map(([p, x]) => fold("log-" + esc(p), `${esc(p)} 的最后几行`, `<pre>${esc(x.tail.join("\n"))}</pre>`)).join("")}`)}</div>`;
   }
   function ci(c) {
-    $("ci-sec").hidden = !c;
-    if (!c) return;
-    const late = Date.now() / 1000 - c.at > 900, groups = new Map(), n = 3;
-    c.runs.forEach((r) => { const k = r.repo || "三个仓库合起来"; groups.set(k, (groups.get(k) || []).concat(r)); });
-    const open = [...groups].filter(([k]) => k !== "三个仓库合起来").sort((x, y) => x[0] < y[0] ? -1 : 1).concat([...groups].filter(([k]) => k === "三个仓库合起来"));
-    $("ci-line").innerHTML = `${c.running} 个在跑，${c.waiting} 个排队${c.colab.nodes.length ? `，Colab 开着 ${c.colab.nodes.length} 台` : ""}${c.colab.units != null ? `，余额 ${Math.round(c.colab.units)}` : ""}${late ? ` · <span class="stale">停在 ${since(c.at)}</span>` : ""}`;
+    $("ci-sec").hidden = !(c && c.repos);
+    if (!c || !c.repos) return;
+    const jobs = Object.entries(c.jobs), late = Date.now() / 1000 - c.at > 900;
+    $("ci-line").innerHTML = `${jobs.filter(([, j]) => j.phase).length} 个作业在跑，${jobs.filter(([, j]) => j.due).length} 个在等${late ? ` · <span class="stale">停在 ${since(c.at)}</span>` : ""}`;
     const errors = Object.entries(c.errors || {}).map(([k, e]) => `<p class="stale" style="margin:0;font-size:13px">${esc(k)}：${esc(e.text)}（${since(e.at)}起）</p>`).join("");
-    $("ci").innerHTML = errors + open.map(([k, rs]) => `<div class="card" data-c="ci-${esc(rs[0].repo || "combined")}"><h3>${esc(k)}</h3>${rs.slice(0, n).map(ciRun).join("")}${rs.length > n ? `<details class="more" data-k="ci-old-${esc(rs[0].repo || "combined")}"><summary>更早的 ${rs.length - n} 次</summary>${rs.slice(n).map(ciRun).join("")}</details>` : ""}</div>`).join("");
+    const rows = jobs.map(([n, j]) => row([esc(n) + (j.long ? ' <span class="dim">长</span>' : ""), j.phase ? `${j.phase === "fetch" ? "取依赖" : "在跑"} ${span(Date.now() / 1000 - j.began)}，${esc(j.where)}` : j.due ? `等空位${j.why ? "：" + esc(j.why) : ""}` : '<span class="dim">没有新提交</span>',
+      j.last ? `${span(j.last.secs)}，${esc(j.last.where)}，${since(j.last.at)}` : "-"])).join("");
+    $("ci").innerHTML = `${errors}<div class="card" data-c="ci-repos">${Object.entries(c.repos).map(ciRepo).join("")}</div>
+      <details class="more" data-k="ci-jobs"><summary>作业</summary><div class="card scroll"><table class="t">${head(["作业", "现在", "上次用时"])}${rows}</table></div></details>`;
   }
   function render(s) {
     const ms = s.machines, live = ms.filter((m) => m.beat && secs(m.beat.at) <= 200);
