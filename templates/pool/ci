@@ -266,7 +266,7 @@ class CI:
 
     def place(self):
         due = [n for n, s in self.state["jobs"].items() if n in self.jobs and s.get("due") and s.get("wait", 0) <= time.time()]
-        for name in sorted(due, key=lambda n: (bool(self.jobs[n].get("long")), self.state["jobs"][n]["due"])):
+        for name in sorted(due, key=lambda n: (bool(self.jobs[n].get("long")), not self.jobs[n].get("first"), self.state["jobs"][n]["due"])):
             spot = next(filter(None, (self.fits(name, p) for p in self.jobs[name]["on"])), None)
             if spot:
                 self.state["jobs"][name]["began"] = int(time.time())
@@ -305,6 +305,7 @@ class CI:
             jobs[name] = {"repos": job["repos"], "long": bool(job.get("long")), "phase": s.get("phase"), "began": s.get("began") if s.get("phase") else None,
                           "due": s.get("due"), "why": s.get("why"), "now": s.get("now"), "where": "/".join(s["place"][:2]) if s.get("phase") else None,
                           "last": {k: last.get(k) for k in ("at", "secs", "where")} if last else None}
+        who = self.conf.get("who", {})      # {what fails: who looks after it}
         for part, (_, name, p, old) in sorted(told.items()):
             r, part_name = repos.get(part.split("/")[0]), part.split("/")[1]
             if not r:
@@ -313,7 +314,7 @@ class CI:
             if p["state"] == "fail":
                 r["state"] = "red"
                 for b in p["bad"] or ["fails"]:
-                    r["known" if (part, b) in old else "new"].append([part_name, b])
+                    r["known" if (part, b) in old else "new"].append([part_name, b, *([who[b]] if b in who else [])])
             r["flaky"] += [[part_name, b] for b in p["flaky"]]
         for r, v in repos.items():
             own = [j for j in jobs.values() if r in j["repos"]]
@@ -393,7 +394,7 @@ def status(ci, only):
         print(f"{r:<10} {x['state']:<6} {x['commit']} {'(running)' if x['busy'] else ''}")
         for k in ("new", "known", "flaky"):
             if x[k]:
-                print(f"    {k}: " + ", ".join(f"{p}: {b}" for p, b in x[k]))
+                print(f"    {k}: " + ", ".join(f"{p}: {b}" + "".join(f" ({w})" for w in who) for p, b, *who in x[k]))
         if only:
             for p, y in x["parts"].items():
                 print(f"    {p:<18} {y['state']:<6} {span(y['secs']):<5} {' '.join(y['with'] or [])}" + "".join("\n        " + t for t in y["tail"]))
