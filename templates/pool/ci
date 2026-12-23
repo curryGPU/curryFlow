@@ -1686,7 +1686,7 @@ def cmd_status(a, conf, flow, repos, state):
         print(f"{r['id']} {r['kind']} {what}" + (f": {r['error']}" if r.get("error") else ""))
         for s, v in svc.stage_states(r).items():
             print(f"   {s:<22} {v['state']:<10} {span(svc.clock() - v['since'] if v.get('since') else v['secs']):>6} {v['where']:<8} {v.get('note') or ''}")
-            for line in (v.get("tail") or [])[-a.lines:] if v["state"] in ("failed", "flaky") else []:
+            for line in (v.get("tail") or [])[-a.lines:] if a.lines and v["state"] in ("failed", "flaky") else []:
                 print("      | " + line)
     for what, e in svc.state["errors"].items():
         print(f"trouble: {what}: {e['text']}")
