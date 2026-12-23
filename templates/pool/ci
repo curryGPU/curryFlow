@@ -643,7 +643,8 @@ ci_stage() {  # NAME LOG COMMAND...
     [ $rc = 0 ] || [ $rc = 77 ] || ! tail -n 5 "$l" "${l%.log}/provision.log" 2> /dev/null |
         grep -E '^provision: ERROR: .*(not fetched from|download of|: HTTP [45])' || exit 98
     case $rc in 0|77) ;; *) ci_bad=1; echo "CI-LOG $s"; tail -n 20 "$l" 2> /dev/null
-        head -n 30 "${l%.log}/summary.txt" 2> /dev/null; echo CI-LOG-END ;; esac
+        [ -s "${l%.log}/summary.txt" ] && head -n 28 "${l%.log}/summary.txt" || grep -m 15 -E '^FAIL|^error' "$l"
+        echo CI-LOG-END ;; esac
     ci_mark "$s" $rc $(( $(date +%s) - t )); return $rc
 }
 '''
