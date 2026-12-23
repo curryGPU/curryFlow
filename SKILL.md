@@ -84,11 +84,12 @@ curryPlan 机                收心跳、出"机器"页，每分钟自动同步�
 
 `templates/pool/ci` 每分钟看配置里各仓库分支的新提交，按提交自己的 `ci/accept --list/--plan` 拆成作业，经 `flow run --isolated --no-wait`
 放到配置准许的槽位；再把几个仓库的 main 互相用候选跑一遍（`combined`），夜里跑全部阶段。配置是 machines 仓库里的 `ci.json`，
-在 `machines.json` 登记为发起机的那台 Mac 上运行。
+在机器池里一台常开的 Linux 机器上作为 systemd 用户服务运行：那台机器要能 ssh 到其他场地和 curryPlan 机，有 docker 和
+`~/.config/curryflow/github-token`。推 machines 仓库就是部署：`beat` 拉下来后服务自己换成新的。
 
 ```sh
 ci plan [--empty] [--needs]     # 现在的提交会跑什么、放在哪、多久出结果；什么也不启动
-ci agent install                # 装成当前用户的 launchd 任务；remove、status 同理
+ci service install              # 装成当前用户的 systemd 服务；remove、status 同理
 ci status                       # 最近的提交和各阶段；同样的内容在"机器"页的"持续集成"一节
 ci release                      # 停掉它自己开的、没有作业的 Colab 节点（先停掉服务）
 ```
