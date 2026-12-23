@@ -264,7 +264,10 @@ class CI:
         log.info("%s: %s on %s/%s: %s", name, phase, m, slot, out.strip() or clean(err))
         self.trouble(f"start of {name}", err or "no answer" if code else None)
         if code:
-            self.back(name, err)    # a container that did start is found by nobody and ends by itself
+            # Somebody was quicker: the machine is full for this round, and it is no failure of the job. A container that did
+            # start all the same is found by nobody and ends by itself.
+            self.seen.pop(m, None)
+            s.update(phase=None, wait=int(time.time()) + 120, why=clean(err))
 
     # -------- what the page shows
 
