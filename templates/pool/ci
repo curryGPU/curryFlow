@@ -335,10 +335,18 @@ class CI:
         if not code:
             self.sent = (body, time.time())
 
+    def clean(self):
+        """Once a day, what `prefix --clean` finds to delete; on a disk with room that is nothing."""
+        if time.time() - self.state.get("cleaned", 0) > 86400 and os.path.exists(os.path.join(ROOT, "prefix")):
+            self.state["cleaned"] = int(time.time())
+            for m in sorted({p.split("/")[0] for j in self.jobs.values() for p in j["on"]}):
+                log.info("clean %s: %s", m, clean(run([sys.executable, os.path.join(ROOT, "prefix"), "--clean", "--machine", m], 900)[1].strip()))
+
     def tick(self):
         self.look()
         self.poll()
         self.place()
+        self.clean()
         self.save()
         self.publish()
 
