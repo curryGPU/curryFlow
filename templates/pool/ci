@@ -16,6 +16,7 @@ work by hand uses. Do not point this at branches or pull requests of outsiders.
 
 A script reports with lines of its log (ci-jobs/lib.sh writes them):
   CI REPO/STAGE ok|fail|flaky|skip SECONDS      CI-BAD REPO/STAGE NAME      CI-FLAKY REPO/STAGE NAME
+  CI-WITH REPO/STAGE PEER=COMMIT...             what of the other repositories the stage ran with
 """
 import argparse
 import concurrent.futures
@@ -72,14 +73,17 @@ def span(s):
 
 def parse(text):
     """{part: {state, secs, bad, flaky, tail}} of a job's log. A part's tail is what stands before its line."""
-    parts, bad, flaky, lines = {}, {}, {}, []
+    parts, bad, flaky, peers, lines = {}, {}, {}, {}, []
     for line in text.splitlines():
+        if line.startswith("CI-WITH ") and re.fullmatch(r"CI-WITH [\w.-]+/[\w.-]+( [\w-]+=[\w.-]*)*", line):
+            _, part, *peers[part] = line.split()
+            continue
         m = re.match(r"(CI|CI-BAD|CI-FLAKY) ([\w.-]+/[\w.-]+) (\S+)(?: (\d+))?$", line)
         if not m:
             lines.append(clean(line))
         elif m.group(1) == "CI":
             parts[m.group(2)] = {"state": m.group(3), "secs": int(m.group(4) or 0), "bad": bad.pop(m.group(2), []),
-                                 "flaky": flaky.pop(m.group(2), []), "tail": lines[-30:] if m.group(3) in ("fail", "flaky") else []}
+                                 "flaky": flaky.pop(m.group(2), []), "with": peers.pop(m.group(2), []), "tail": lines[-30:] if m.group(3) in ("fail", "flaky") else []}
             lines = []
         else:
             (bad if m.group(1) == "CI-BAD" else flaky).setdefault(m.group(2), []).append(m.group(3))
@@ -239,9 +243,26 @@ class CI:
             sum(ncpus(o.get("fixed_cpus")) for o in owned) - threads
         left = gib(conf["pool"]["mem"]) - sum(gib(j["mem"]) for j in running) - sum(gib(p[3]) for p in ours) - \
             sum(gib(o.get("mem")) for o in owned) - gib(mem)
-        keep = self.conf["keep_free"].get(m, 1)
+        if self.jobs[name].get("long") and not self.leaves_room(name, m, threads):
+            return None
+        keep = 0 if self.jobs[name].get("long") else self.conf["keep_free"].get(m, 1)
         least = min((o for o in slots.values() if not o.get("owner")), key=lambda o: gib(o["mem"]))
         return [m, slot, threads, mem] if free >= keep * least["threads"] and left >= keep * gib(least["mem"]) else None
+
+    def leaves_room(self, name, machine, threads):
+        """Outside the slots of ci the long queue has one job at a time in the whole pool, and only while 32 threads stay
+        free on some machine for the others."""
+        def free(m):
+            conf, running = self.pool["machines"][m], [j for j in self.seen[m] if not j.get("reason")]
+            idle = [o for n, o in conf["slots"].items() if o.get("owner") and o.get("fixed_cpus") and not any(j["slot"] == n for j in running)]
+            return ncpus(conf["pool"]["cpus"]) - sum(j["threads"] for j in running) - sum(ncpus(o["fixed_cpus"]) for o in idle)
+        if not self.conf.get("long_outside", True):     # somebody needs the room more
+            return False
+        for n, s in self.state["jobs"].items():
+            if n != name and s.get("phase") and self.jobs.get(n, {}).get("long") and \
+                    not self.pool["machines"][s["place"][0]]["slots"].get(s["place"][1], {}).get("owner"):
+                return False
+        return any(free(m) - (threads if m == machine else 0) >= 32 for m in self.seen)
 
     def place(self):
         due = [n for n, s in self.state["jobs"].items() if n in self.jobs and s.get("due") and s.get("wait", 0) <= time.time()]
@@ -288,7 +309,7 @@ class CI:
             r, part_name = repos.get(part.split("/")[0]), part.split("/")[1]
             if not r:
                 continue
-            r["parts"][part_name] = {**{k: p[k] for k in ("state", "secs", "tail")}, "job": name}
+            r["parts"][part_name] = {**{k: p.get(k) for k in ("state", "secs", "tail", "with")}, "job": name}
             if p["state"] == "fail":
                 r["state"] = "red"
                 for b in p["bad"] or ["fails"]:
@@ -367,7 +388,7 @@ def status(ci, only):
                 print(f"    {k}: " + ", ".join(f"{p}: {b}" for p, b in x[k]))
         if only:
             for p, y in x["parts"].items():
-                print(f"    {p:<18} {y['state']:<6} {span(y['secs'])}" + "".join("\n        " + t for t in y["tail"]))
+                print(f"    {p:<18} {y['state']:<6} {span(y['secs']):<5} {' '.join(y['with'] or [])}" + "".join("\n        " + t for t in y["tail"]))
     for n, j in v["jobs"].items():
         last = f"last {span(j['last']['secs'])} on {j['last']['where']}, {span(time.time() - j['last']['at'])} ago" if j["last"] else "never ran"
         now = f"{j['phase']} on {j['where']} for {span(time.time() - j['began'])} {j['now'] or ''}" if j["phase"] else f"waits {j['why'] or ''}" if j["due"] else "nothing new"
