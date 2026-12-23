@@ -643,7 +643,8 @@ def sync_home(path, repo, proxy, timeout):
 def git(*args, input=None, proxy=None, cwd=None, timeout=45, detach=False):
     ssh = ("ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new"
            " -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ControlMaster=auto -o ControlPersist=10m -o ControlPath=~/.ssh/cf-%C")
-    if proxy:
+    nc = subprocess.run(["nc", "-h"], capture_output=True, text=True) if proxy and shutil.which("nc") else None
+    if nc and "-X" in nc.stdout + nc.stderr:        # an nc that knows no proxy: direct
         ssh += f" -o 'ProxyCommand=nc -X connect -x {proxy} %h %p'"
     env = {**os.environ, "GIT_SSH_COMMAND": ssh, "GIT_TERMINAL_PROMPT": "0"}
     r = subprocess.run(["git", *args], cwd=cwd or ROOT, input=input, capture_output=True, text=True, env=env,

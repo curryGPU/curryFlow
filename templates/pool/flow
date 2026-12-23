@@ -317,10 +317,15 @@ def sweep_old():
         except OSError:
             pass
 
+def nc_proxies():
+    """Whether this host's nc speaks to an HTTP proxy (OpenBSD's does; without it the host's own ssh goes direct)."""
+    r = subprocess.run(["nc", "-h"], capture_output=True, text=True) if shutil.which("nc") else None
+    return bool(r) and "-X" in r.stdout + r.stderr
+
 def ssh_cmd_host(proxy=None):
     s = ("ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new"
          " -o ServerAliveInterval=15 -o ServerAliveCountMax=3")
-    if proxy:
+    if proxy and nc_proxies():
         s += f" -o 'ProxyCommand=nc -X connect -x {proxy} %h %p'"
     return s
 
@@ -491,6 +496,30 @@ def prepare_etc_overlay(image, workdir, uid, gid, user, home):
     open(pw_out, "w").write("\n".join(pw_lines) + "\n")
     open(gr_out, "w").write("\n".join(gr_lines) + "\n")
     return pw_out, gr_out
+
+# In an isolated container: 127.0.0.1:PORT there is the proxy's socket file, so the container needs no host network.
+RELAY = """
+import socket, sys, threading
+def copy(a, b):
+    try:
+        while (d := a.recv(1 << 16)):
+            b.sendall(d)
+    except OSError:
+        pass
+    try:
+        b.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+s = socket.create_server(("127.0.0.1", int(sys.argv[1])), backlog=128)
+while True:
+    c, _ = s.accept()
+    try:
+        u = socket.socket(socket.AF_UNIX); u.connect("/run/cf-proxy/" + sys.argv[2])
+    except OSError:
+        c.close(); continue
+    for x, y in ((c, u), (u, c)):
+        threading.Thread(target=copy, args=(x, y), daemon=True).start()
+"""
 
 def op_mirror():
     project = REQ["project"]
@@ -666,6 +695,12 @@ def op_start():
             "GIT_SSH_COMMAND": container_ssh(proxy),
             "CUDA_VISIBLE_DEVICES": gpu_req if gpu_req else "",
         }
+        # A proxy on the host's loopback: a job by hand shares the host's network to reach it, an isolated one only gets the
+        # proxy's socket file ("proxy_socket" of the machine), and goes direct when there is none.
+        loopback = bool(proxy) and (proxy.startswith("127.") or proxy.startswith("localhost"))
+        sock = os.path.expanduser(m.get("proxy_socket") or "") if isolated and loopback else ""
+        if isolated and loopback and not sock:
+            proxy = None
         if isolated:
             del env["GIT_SSH_COMMAND"]
             env["GIT_TERMINAL_PROMPT"] = "0"
@@ -726,7 +761,7 @@ def op_start():
         ]
         if os.path.isfile(TOKEN_FILE) and not isolated:
             run_args.extend(["-v", f"{TOKEN_FILE}:/run/cf-gh-token:ro"])
-        if proxy and (proxy.startswith("127.") or proxy.startswith("localhost")):
+        if loopback and not isolated:
             run_args.extend(["--network", "host"])
         else:
             run_args.extend(["--hostname", f"cf-{REQ['machine']}-{slot_label}"])
@@ -739,7 +774,12 @@ def op_start():
             'if [ -r /run/cf-gh-token ]; then export GH_TOKEN="$(tr -d \'\\r\\n\' </run/cf-gh-token)"; fi; '
             f'exec timeout --signal=TERM --kill-after=15 {timeout_s}s bash -c "$1"'
         )
-        run_args.extend([image, "bash", "-c", inner, "cf-job", cmd_str])
+        if sock:
+            port = proxy.rsplit(":", 1)[1]
+            run_args.extend(["-v", f"{os.path.dirname(sock)}:/run/cf-proxy:ro"])
+            inner = ('python3 -c "$2" "$3" "$4" & for i in $(seq 50); do (exec 3<>"/dev/tcp/127.0.0.1/$3") 2>/dev/null && break; sleep 0.1; done; '
+                     + inner)
+        run_args.extend([image, "bash", "-c", inner, "cf-job", cmd_str, *([RELAY, port, os.path.basename(sock)] if sock else [])])
 
         with open(lock_path, "w") as lf:
             fcntl.flock(lf, fcntl.LOCK_EX)
