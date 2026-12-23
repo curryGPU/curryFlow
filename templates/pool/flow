@@ -522,7 +522,8 @@ def op_start():
     scfg = slots_cfg.get(slot) or {}
     if slot and slot not in slots_cfg:
         die(f"没有预设槽位 {slot}（可选：{'、'.join(slots_cfg) or '无'}，或直接省略 --slot 从授权池动态分核）", 99)
-    if scfg.get("owner") and scfg["owner"] != project:
+    # The owner is a project, or "ci" for the jobs of any project that ci starts.
+    if scfg.get("owner") and scfg["owner"] != project and not (scfg["owner"] == "ci" and REQ.get("isolated")):
         die(f"槽位 {slot} 专供 {scfg['owner']} 使用，换别的槽位", 99)
 
     pool_cpus = cpu_list(pool["cpus"])
