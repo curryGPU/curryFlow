@@ -628,6 +628,9 @@ ci_stage() {  # NAME LOG COMMAND...
     local s=$1 l=$2 t rc; shift 2
     [ $ci_stop = 0 ] || { ci_mark "$s" notrun 0; return 1; }
     t=$(date +%s); "$@"; rc=$?
+    # A download that broke off says nothing about the commit: the job goes back to the queue.
+    [ $rc = 0 ] || [ $rc = 77 ] || ! tail -n 5 "$l" "${l%.log}/provision.log" 2> /dev/null |
+        grep -E '^provision: ERROR: .*(not fetched from|download of|: HTTP [45])' || exit 98
     case $rc in 0|77) ;; *) ci_bad=1; echo "CI-LOG $s"; tail -n 20 "$l" 2> /dev/null
         head -n 30 "${l%.log}/summary.txt" 2> /dev/null; echo CI-LOG-END ;; esac
     ci_mark "$s" $rc $(( $(date +%s) - t )); return $rc
@@ -1038,7 +1041,9 @@ class Service:
                 self.verdict(r, j, s, (143, 0), last, "cancelled by hand")
             self.close(r, j, "cancelled")
             return
-        if found["code"] == 98 and missing == j["todo"]:       # its inputs did not arrive whole: not the commit's doing
+        if found["code"] == 98 and missing:       # its inputs did not arrive whole: not the commit's doing
+            j["avoid"].append(j["place"][0])
+            j["errors"] += 1              # counts twice: a source that is not there must not be asked for hours
             self.requeue(r, j, "inputs: " + (last or [""])[-1], started=False)
             return
         for i, s in enumerate(missing):
@@ -1362,6 +1367,8 @@ class Service:
                 st = v.get("state")
                 if j["state"] in ACTIVE and s in j["todo"] and v.get("try") != (len(j["tries"]) if j["state"] == "running" else -1):
                     st = j["state"]
+                    if st == "running" and s != next((t for t in j["todo"] if (j["res"].get(t) or {}).get("try") != len(j["tries"])), s):
+                        st = "waiting"
                 elif not st:
                     st = j["state"] if j["state"] != "passed" else "blocked"
                 x = {"state": st, "secs": v.get("secs") or 0, "where": v.get("where") or (j.get("place") or [""])[0], "job": j["name"]}
