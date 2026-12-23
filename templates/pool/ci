@@ -176,7 +176,9 @@ class CI:
                     continue
                 parts, rest = parse(out)
                 s["now"] = {k: v["state"] for k, v in parts.items()}
-                if j.get("reason"):
+                if j.get("reason") and not parts and "another job used the slot" in out:
+                    self.back(name, "another job used the slot between the phases")
+                elif j.get("reason"):
                     note = {"timeout": "timeout"}.get(j["reason"]) or j.get("note") or (f"ended with {j['code']}" if j["code"] else None)
                     self.finish(name, parts, rest, note)
 
