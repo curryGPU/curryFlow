@@ -252,10 +252,11 @@ svg.sp line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-s
     if (!c || !c.repos) return;
     const jobs = Object.entries(c.jobs), late = Date.now() / 1000 - c.at > 900;
     $("ci-line").innerHTML = `${jobs.filter(([, j]) => j.phase).length} 个作业在跑，${jobs.filter(([, j]) => j.due).length} 个在等${late ? ` · <span class="stale">停在 ${since(c.at)}</span>` : ""}`;
+    const notes = (c.notes || []).map((t) => `<p class="stale" style="margin:0;font-size:13px">${esc(t)}</p>`).join("");
     const errors = Object.entries(c.errors || {}).map(([k, e]) => `<p class="stale" style="margin:0;font-size:13px">${esc(k)}：${esc(e.text)}（${since(e.at)}起）</p>`).join("");
     const rows = jobs.map(([n, j]) => row([esc(n) + (j.long ? ' <span class="dim">长</span>' : ""), j.phase ? `${j.phase === "fetch" ? "取依赖" : "在跑"} ${span(Date.now() / 1000 - j.began)}，${esc(j.where)}` : j.due ? `等空位${j.why ? "：" + esc(j.why) : ""}` : '<span class="dim">没有新提交</span>',
       j.last ? `${span(j.last.secs)}，${esc(j.last.where)}，${since(j.last.at)}` : "-"])).join("");
-    $("ci").innerHTML = `${errors}<div class="card" data-c="ci-repos">${Object.entries(c.repos).map(ciRepo).join("")}</div>
+    $("ci").innerHTML = `${notes}${errors}<div class="card" data-c="ci-repos">${Object.entries(c.repos).map(ciRepo).join("")}</div>
       <details class="more" data-k="ci-jobs"><summary>作业</summary><div class="card scroll"><table class="t">${head(["作业", "现在", "上次用时"])}${rows}</table></div></details>`;
   }
   function render(s) {
