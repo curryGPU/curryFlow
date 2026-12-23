@@ -239,7 +239,7 @@ svg.sp line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-s
   // What `ci` knows: a line a repository, then what fails and did not at the run before, then the rest.
   const since = (t) => span(Date.now() / 1000 - t) + "前";
   function ciRepo([name, r]) {
-    const [cls, word] = { green: ["ok", "绿"], red: ["bad", "红"], none: ["no", "还没跑过"] }[r.state], list = (xs) => xs.map(([p, b]) => `<li>${esc(p)}：<span class="mono">${esc(b)}</span></li>`).join("");
+    const [cls, word] = { green: ["ok", "绿"], red: ["bad", "红"], none: ["no", "还没跑过"] }[r.state], list = (xs) => xs.map(([p, b, w]) => `<li>${esc(p)}：<span class="mono">${esc(b)}</span>${w ? `<span class="dim">，${esc(w)} 在管</span>` : ""}</li>`).join("");
     const parts = Object.entries(r.parts), fold = (key, title, body) => body ? `<details class="more" data-k="ci-${esc(name)}-${key}"><summary>${title}</summary>${body}</details>` : "";
     return `<div class="run"><div class="what"><b>${esc(name)}</b><span class="st"><span class="${cls}">${word}</span>${r.busy ? '<span class="go">在跑</span>' : ""}</span><span class="r mono">${esc(r.commit)}</span></div>
       ${r.new.length ? `<ul class="new">${list(r.new)}</ul>` : ""}
