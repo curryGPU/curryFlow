@@ -86,6 +86,17 @@ def parse(text):
     return parts, lines[-30:]
 
 
+def job_script(name, phase, commits, job):
+    """What a phase of the job runs in its container: ci-jobs/lib.sh and the job's script, both as they are now."""
+    jobs = os.path.join(ROOT, "ci-jobs")
+    script, *args = job.get("script", "").split() or [None]
+    return "\n".join([
+        "set -- " + " ".join(args), f"# ci {name}: {phase}", *(f"export {r.upper()}_COMMIT={sha}" for r, sha in commits.items()),
+        f"PHASE={phase} JOB={name} REPOS='{' '.join(commits)}'", open(os.path.join(jobs, "lib.sh")).read(),
+        *(f"cat > \"$OUT_DIR/{f}\" <<'END-OF-{f}'\n{open(os.path.join(jobs, f)).read()}\nEND-OF-{f}" for f in sorted(os.listdir(jobs)) if f.endswith(".py")),
+        open(os.path.join(jobs, script)).read() if script else job["cmd"]])
+
+
 class CI:
     def __init__(self):
         self.conf = json.load(open(os.path.join(ROOT, "ci.json")))
@@ -167,6 +178,10 @@ class CI:
                 self.finish(name, {}, [], "cancelled by hand")
             elif s["phase"] == "fetch" and j.get("reason"):
                 if j["code"] == 0:
+                    # What another machine has built already is copied, not built again: the lines "NEED KEY" of the log.
+                    need = re.findall(r"^NEED (\S+)$", flow("log", f"{s['place'][0]}:{s['id']}", "-n", "50")[1], re.M)
+                    if need and os.path.exists(os.path.join(ROOT, "prefix")):
+                        log.info("%s: %s", name, run([sys.executable, os.path.join(ROOT, "prefix"), "--take", *need, "--machine", s["place"][0]], 600)[1].strip() or "nothing to take")
                     self.start(name, "run", s["place"], s["commits"])
                 else:
                     self.back(name, "fetch: " + (j.get("last") or f"exit {j['code']}"))
@@ -242,16 +257,9 @@ class CI:
         s.update(phase=phase, place=place, commits=commits, tag=f"ci@{name}/{phase}/{self.state['n']}", id=None, due=None, why=None, now=None)
         self.save()                 # before anything starts: after a crash the tag finds the container
         m, slot, threads, mem = place
-        jobs = os.path.join(ROOT, "ci-jobs")
-        tools = [f for f in sorted(os.listdir(jobs)) if f.endswith(".py")]
-        script = "\n".join([f"# ci {name}: {phase}", *(f"export {r.upper()}_COMMIT={sha}" for r, sha in commits.items()),
-                            f"PHASE={phase} JOB={name} REPOS='{' '.join(commits)}'", open(os.path.join(jobs, "lib.sh")).read(),
-                            *(f"cat > \"$OUT_DIR/{f}\" <<'END-OF-{f}'\n{open(os.path.join(jobs, f)).read()}\nEND-OF-{f}" for f in tools),
-                            open(os.path.join(jobs, job["script"].split()[0])).read() if "script" in job else job["cmd"]])
-        args = job.get("script", "").split()[1:]
         code, out, err = flow("run", "--machine", m, "--slot", slot, "--threads", str(threads), "--mem", mem, "--project", job["repos"][0],
                               "--commit", commits[job["repos"][0]], "--timeout", str(int(3600 * job.get("hours", 2))), "--isolated",
-                              *(["--keys"] if phase == "fetch" else []), "--no-wait", "--", "set -- " + " ".join(args) + "\n" + script,
+                              *(["--keys"] if phase == "fetch" else []), "--no-wait", "--", job_script(name, phase, commits, job),
                               timeout=900, CF_WHO=s["tag"])
         log.info("%s: %s on %s/%s: %s", name, phase, m, slot, out.strip() or clean(err))
         self.trouble(f"start of {name}", err or "no answer" if code else None)
