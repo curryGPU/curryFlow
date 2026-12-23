@@ -59,6 +59,21 @@
 svg.sp { display: block; width: 100%; height: 48px; margin-top: 8px; }
 svg.sp polyline { fill: none; stroke: var(--accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
 svg.sp line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-stroke; }
+/* continuous integration: a commit a line, a stage a chip */
+.ci { display: grid; gap: 10px; }
+.ci .run { padding: 8px 0; border-top: 1px solid var(--line); }
+.ci h3 + .run { border: 0; padding-top: 2px; }
+.ci .what { display: flex; gap: 8px; align-items: baseline; font-size: 13px; min-width: 0; }
+.ci .what > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.ci .what .r { margin-left: auto; font-size: 12px; color: var(--ink-3); white-space: nowrap; }
+.ci .st { display: flex; flex-wrap: wrap; gap: 5px 6px; margin-top: 6px; font-size: 12px; }
+.ci .st span { padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--ink-2); white-space: nowrap; }
+.ci .st .ok { background: var(--accent-soft); border-color: transparent; }
+.ci .st .go { border-color: var(--accent); color: var(--accent); }
+.ci .st .bad { background: var(--warn); border-color: var(--warn); color: var(--surface); font-weight: 600; }
+.ci .st .flaky { border-color: var(--warn); color: var(--warn); font-weight: 600; }
+.ci .st .no { color: var(--ink-3); border-style: dashed; }
+.ci pre { margin: 6px 0 0; padding: 8px 10px; max-height: 320px; overflow: auto; background: var(--sunk); border-radius: 6px; font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 760px) {
   .ov .hd { display: none; }
   .ov a { grid-template-columns: minmax(0, 1fr) auto; }
@@ -81,6 +96,7 @@ svg.sp line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-s
 <section class="sec" data-c="say"><h2>总览 <small id="line"></small></h2><div class="card"><div class="ov" id="ov"></div>
   <div class="key"><span class="pips"><s class="busy"></s>跑着作业</span><span class="pips"><s></s>空闲</span><span class="pips"><s class="use"></s>没有作业，但核被占着</span><span class="pips"><s class="own"></s>留作专用</span><span class="pips"><s class="off"></s>容器停了</span></div></div>
 </section>
+<section class="sec" data-c="ci" id="ci-sec" hidden><h2>持续集成 <small id="ci-line"></small></h2><div class="ci" id="ci"></div></section>
 <div id="machines"></div>
 </div>
 <script>
@@ -215,6 +231,33 @@ svg.sp line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-s
     $("alerts").innerHTML = !all.length ? "" :
       `<table class="t">${head(["机器", "什么", "情况", "从"])}${all.map((a) => row([esc(a.machine), `<span class="v off">${esc(a.what)}</span>`, esc(a.text), ago(a.since)])).join("")}</table>`;
   }
+  // What `ci` knows: per repository the last commits, then the combined check and the nightly runs.
+  const WORD = { passed: ["ok", "✓"], flaky: ["flaky", "时好时坏"], failed: ["bad", "✗"], error: ["bad", "没跑起来"], cancelled: ["bad", "被取消"], blocked: ["no", "没跑到"],
+    running: ["go", "在跑"], starting: ["go", "启动中"], waiting: ["", "排队"], superseded: ["no", "被新提交取代"], skipped: ["no", "不适用"] };
+  const since = (t) => span(Date.now() / 1000 - t) + "前";
+  function ciRun(r) {
+    const stages = Object.entries(r.stages || {}), key = `ci-${r.id}`;
+    const chips = stages.map(([n, v]) => { const [cls, word] = WORD[v.state] || ["", v.state];
+      const time = v.state === "running" && v.since ? " " + span(Date.now() / 1000 - v.since) : v.secs ? " " + span(v.secs) : "";
+      return `<span class="${cls}" title="${esc([v.where, v.note].filter(Boolean).join("："))}">${esc(n)} ${word}${time}</span>`; }).join("") +
+      Object.entries(r.off || {}).map(([n, why]) => `<span class="no" title="${esc(why)}">${esc(n)} ${/^same as/.test(why) ? "没受影响" : why === "nightly" ? "夜里跑" : "不跑"}</span>`).join("");
+    const logs = stages.filter(([, v]) => v.tail && v.tail.length).map(([n, v]) =>
+      `<details class="more" data-k="${key}-${esc(n)}"><summary>${esc(n)}${v.state === "flaky" ? " 第一次失败" : v.state === "failed" ? " 失败" : " 上一次失败"}的最后几行${v.where ? `（${esc(v.where)}）` : ""}</summary><pre>${esc(v.tail.join("\n"))}</pre></details>`).join("");
+    const what = r.repo ? `<span class="mono">${esc(r.sha.slice(0, 9))}</span><span title="${esc(r.subject)}">${esc(r.subject)}</span>`
+      : `<span>${r.kind === "nightly" ? "夜间" : "提交后"}</span><span class="mono">${Object.entries(r.heads || {}).map(([p, h]) => esc(p) + " " + esc(h.slice(0, 7))).join(" · ")}</span>`;
+    return `<div class="run"><div class="what">${what}<span class="r">${r.repo && r.kind === "nightly" ? "夜间 · " : ""}${r.repo && r.branch !== "main" ? esc(r.branch) + " · " : ""}${since(r.at)}${r.end ? "，用了 " + span(r.end - r.at) : ""}</span></div>
+      ${r.error ? `<p class="stale" style="margin:6px 0 0;font-size:13px">${esc(r.error)}</p>` : ""}<div class="st">${chips}</div>${logs}</div>`;
+  }
+  function ci(c) {
+    $("ci-sec").hidden = !c;
+    if (!c) return;
+    const late = Date.now() / 1000 - c.at > 900, groups = new Map(), n = 3;
+    c.runs.forEach((r) => { const k = r.repo || "三个仓库合起来"; groups.set(k, (groups.get(k) || []).concat(r)); });
+    const open = [...groups].filter(([k]) => k !== "三个仓库合起来").sort((x, y) => x[0] < y[0] ? -1 : 1).concat([...groups].filter(([k]) => k === "三个仓库合起来"));
+    $("ci-line").innerHTML = `${c.running} 个在跑，${c.waiting} 个排队${c.colab.nodes.length ? `，Colab 开着 ${c.colab.nodes.length} 台` : ""}${c.colab.units != null ? `，余额 ${Math.round(c.colab.units)}` : ""}${late ? ` · <span class="stale">停在 ${since(c.at)}</span>` : ""}`;
+    const errors = Object.entries(c.errors || {}).map(([k, e]) => `<p class="stale" style="margin:0;font-size:13px">${esc(k)}：${esc(e.text)}（${since(e.at)}起）</p>`).join("");
+    $("ci").innerHTML = errors + open.map(([k, rs]) => `<div class="card" data-c="ci-${esc(rs[0].repo || "combined")}"><h3>${esc(k)}</h3>${rs.slice(0, n).map(ciRun).join("")}${rs.length > n ? `<details class="more" data-k="ci-old-${esc(rs[0].repo || "combined")}"><summary>更早的 ${rs.length - n} 次</summary>${rs.slice(n).map(ciRun).join("")}</details>` : ""}</div>`).join("");
+  }
   function render(s) {
     const ms = s.machines, live = ms.filter((m) => m.beat && secs(m.beat.at) <= 200);
     let free = 0, total = 0, running = 0;
@@ -231,6 +274,7 @@ svg.sp line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-s
     $("ov").innerHTML = '<div class="hd"><span>机器</span><span>槽位</span><span>CPU（忙线程）</span><span>内存</span><span></span></div>' + ms.map(overview).join("");
     const open = new Set([...document.querySelectorAll("details[open][data-k]")].map((d) => d.dataset.k));   // the page is drawn again every 30 s
     // Machines at work first; those without a heartbeat are in the overview already.
+    ci(s.ci);
     const rank = (m) => (m.beat.slots || []).some((x) => x.job) ? 0 : 1;
     $("machines").innerHTML = ms.filter((m) => m.beat && secs(m.beat.at) <= 200).sort((x, y) => rank(x) - rank(y)).map(machine).join("");
     document.querySelectorAll("details[data-k]").forEach((d) => { d.open = open.has(d.dataset.k); });

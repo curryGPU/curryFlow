@@ -5,7 +5,8 @@ usage: status [--history FILE]
 
 Run every minute on the curryPlan machine from a clone of the pool repository (machines.json, pulled from GitHub).
 With --history, FILE keeps the last three hours of each machine's busy threads and used memory, one point a minute,
-and the output carries it. A slot's job and a machine's alerts are in its heartbeat.
+and the output carries it. A slot's job and a machine's alerts are in its heartbeat. What `ci` sends (~/curryflow/ci.json)
+goes along as "ci".
 """
 import argparse
 import glob
@@ -50,6 +51,10 @@ def main():
     out = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "now": int(time.time()),
            "machines": [{"name": name, "conf": c, "beat": beats.get(name), "history": hist.get(name, [])}
                         for name, c in conf["machines"].items()]}
+    try:
+        out["ci"] = json.load(open(os.path.expanduser("~/curryflow/ci.json")))
+    except (OSError, ValueError):
+        pass
     print(json.dumps(out, ensure_ascii=False))
 
 

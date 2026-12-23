@@ -3,11 +3,15 @@
 over SSH and runs every job in its own dedicated Docker container (`docker run -d --init`). Zero remote `executor`.
 
 usage: flow run --machine M [--slot S] [--threads N | --cpus SPEC] [--mem SIZE] [--gpu SPEC] --project P
-                [--commit REV | --here] [--timeout SECONDS] [--clean] [--no-wait] -- COMMAND...
+                [--commit REV | --here] [--timeout SECONDS] [--clean] [--isolated] [--no-wait] -- COMMAND...
        flow wait [M:]ID          (also: flow attach) follow a job container to completion
        flow cancel [M:]ID        stop and clean up a running job container
        flow log [M:]ID [-n N]    tail a job container's stdout/stderr log
        flow ls [--machine M]...  list running/recent job containers and host alerts across the pool
+
+--isolated is for commits nobody has read yet (ci): the container gets neither the host's SSH keys nor its GitHub token,
+its dependency cache (<deps_cache>-ci) and its work tree (<slot directory>-ci) are not those of the jobs started by hand,
+and nothing an earlier job left in them is executed or followed by the host.
 """
 import argparse
 import base64
@@ -32,7 +36,7 @@ SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAli
        "-o", "ServerAliveCountMax=4"]
 
 REMOTE_PY = r'''
-import base64, calendar, collections, fcntl, glob, json, os, pwd, re, shlex, shutil, signal, subprocess, sys, time
+import base64, calendar, collections, fcntl, glob, json, os, pwd, re, shlex, shutil, signal, subprocess, sys, tempfile, time
 
 os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", "")
 DARWIN = sys.platform == "darwin"
@@ -396,9 +400,38 @@ def sweep_tmpdir(path):
             except OSError:
                 pass
 
-def prepare_worktree(workdir, project, mirror, sha, clean, deps_cache, image):
+def only_dir(path):
+    """PATH is a directory of ours or does not exist: a job can leave a link here that points out of its container."""
+    if os.path.lexists(path) and (os.path.islink(path) or not os.path.isdir(path)):
+        os.unlink(path)
+
+def only_file(path):
+    if os.path.islink(path) or (os.path.lexists(path) and not os.path.isfile(path)):
+        shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.unlink(path)
+
+def fresh_git(tree, mirror, sha):
+    """A new .git in TREE at SHA: the configuration and hooks a job left in the old one would run on the host. Files
+    that already have the commit's content keep their time, so .build/ stays incremental."""
+    tmp = tempfile.mkdtemp(prefix=".cf-git-", dir=os.path.dirname(tree))
+    subprocess.run(["git", "init", "-q", tmp], check=True)
+    subprocess.run(["git", "-C", tmp, "fetch", "-q", "--no-tags", mirror, sha], check=True)
+    old = os.path.join(tree, ".git")
+    if os.path.isdir(old) and not os.path.islink(old):
+        shutil.rmtree(old)
+    elif os.path.lexists(old):
+        os.unlink(old)
+    os.makedirs(tree, exist_ok=True)
+    os.rename(os.path.join(tmp, ".git"), old)
+    shutil.rmtree(tmp)
+    subprocess.run(["git", "-C", tree, "read-tree", sha], check=True)
+    subprocess.run(["git", "-C", tree, "update-index", "-q", "--refresh"], capture_output=True)
+
+def prepare_worktree(workdir, project, mirror, sha, clean, deps_cache, image, isolated=False):
     os.makedirs(workdir, exist_ok=True)
     tree = os.path.join(workdir, project)
+    if isolated:
+        only_dir(tree)
+        fresh_git(tree, mirror, sha)
     if not os.path.isdir(os.path.join(tree, ".git")):
         tmp = f"{tree}.tmp{os.getpid()}"
         shutil.rmtree(tmp, ignore_errors=True)
@@ -418,7 +451,13 @@ def prepare_worktree(workdir, project, mirror, sha, clean, deps_cache, image):
     subprocess.run(["git", "-C", tree, "clean", "-fdq"], check=True)
     stamp_path = os.path.join(tree, ".build", ".cf-env.json")
     deps_path = os.path.join(tree, "deps.json")
-    cur_env = {"deps": open(deps_path).read() if os.path.isfile(deps_path) else "",
+    if isolated:
+        only_dir(os.path.join(tree, ".build"))
+        only_dir(os.path.join(tree, ".build", "tmp"))
+        for p in [stamp_path, *glob.glob(glob.escape(stamp_path) + ".tmp*")]:   # jdump writes through the second
+            only_file(p)
+    # A deps.json that is a link would copy a file of the host into the job's tree.
+    cur_env = {"deps": open(deps_path).read() if os.path.isfile(deps_path) and not os.path.islink(deps_path) else "",
                "cache": deps_cache, "image": image}
     old_env = jload(stamp_path)
     if clean or (old_env is not None and old_env != cur_env):
@@ -447,6 +486,8 @@ def prepare_etc_overlay(image, workdir, uid, gid, user, home):
     gr_lines.append(f"{user}:x:{gid}:")
     pw_out = os.path.join(workdir, ".cf-passwd")
     gr_out = os.path.join(workdir, ".cf-group")
+    only_file(pw_out)
+    only_file(gr_out)
     open(pw_out, "w").write("\n".join(pw_lines) + "\n")
     open(gr_out, "w").write("\n".join(gr_lines) + "\n")
     return pw_out, gr_out
@@ -580,10 +621,13 @@ def op_start():
             slot_label = slot
         else:
             k = 0
-            while os.path.join(work_root, f"w{k}") in used_workdirs:
+            while used_workdirs & {os.path.join(work_root, f"w{k}{x}") for x in ("", "-ci")}:
                 k += 1
             workdir = os.path.join(work_root, f"w{k}")
             slot_label = f"w{k}"
+        isolated = bool(REQ.get("isolated"))
+        if isolated:
+            workdir += "-ci"
 
         jdump(resv_path, {"id": rid, "pid": os.getpid(), "at": time.time(), "cpus": cpus_spec,
                           "mem_bytes": req_mem, "gpu": gpu_req, "slot": slot_label, "workdir": workdir})
@@ -591,13 +635,16 @@ def op_start():
     try:
         deps_cache = os.path.expanduser(m["deps_cache"]) if m.get("deps_cache") else os.path.expanduser("~/deps/cache")
         deps_tools = os.path.expanduser(m.get("deps_tools") or os.path.join(os.path.dirname(deps_cache), "tools"))
+        if isolated:
+            deps_cache += "-ci"
         os.makedirs(deps_cache, exist_ok=True)
         os.makedirs(deps_tools, exist_ok=True)
 
-        tree = prepare_worktree(workdir, project, mirror, sha, REQ.get("clean", False), deps_cache, image)
+        tree = prepare_worktree(workdir, project, mirror, sha, REQ.get("clean", False), deps_cache, image, isolated)
         uid, gid = os.getuid(), os.getgid()
         user = pwd.getpwuid(uid).pw_name
         home = os.path.join(workdir, ".home")
+        only_dir(home)
         os.makedirs(home, exist_ok=True)
         pw_file, gr_file = prepare_etc_overlay(image, workdir, uid, gid, user, home)
 
@@ -618,6 +665,9 @@ def op_start():
             "GIT_SSH_COMMAND": container_ssh(proxy),
             "CUDA_VISIBLE_DEVICES": gpu_req if gpu_req else "",
         }
+        if isolated:
+            del env["GIT_SSH_COMMAND"]
+            env["GIT_TERMINAL_PROMPT"] = "0"
         if proxy:
             url = "http://" + proxy
             env.update({"http_proxy": url, "https_proxy": url, "HTTP_PROXY": url, "HTTPS_PROXY": url,
@@ -654,7 +704,8 @@ def op_start():
             "-v", f"{workdir}:{workdir}",
             "-v", f"{deps_cache}:{deps_cache}",
             "-v", f"{deps_tools}:/opt/tools:ro",
-            "-v", f"{os.path.expanduser('~/.ssh')}:{SSH_MOUNT}:ro",
+            *(["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "65536"] if isolated else
+              ["-v", f"{os.path.expanduser('~/.ssh')}:{SSH_MOUNT}:ro"]),
             "-v", f"{pw_file}:/etc/passwd:ro",
             "-v", f"{gr_file}:/etc/group:ro",
             "--label", "curryflow=1",
@@ -672,7 +723,7 @@ def op_start():
             "--label", f"cf.gpu={gpu_req}",
             "--label", f"cf.workdir={workdir}",
         ]
-        if os.path.isfile(TOKEN_FILE):
+        if os.path.isfile(TOKEN_FILE) and not isolated:
             run_args.extend(["-v", f"{TOKEN_FILE}:/run/cf-gh-token:ro"])
         if proxy and (proxy.startswith("127.") or proxy.startswith("localhost")):
             run_args.extend(["--network", "host"])
@@ -891,7 +942,7 @@ def colab_op_start():
             "CF_CPUS": cpus_spec, "CF_THREADS": str(threads_n), "CF_MEM_GB": "48",
             "CF_PROJECT": project, "CF_COMMIT": sha, "CF_DEPS_CACHE": deps_cache,
         }
-        if os.path.isfile(TOKEN_FILE):
+        if os.path.isfile(TOKEN_FILE) and not REQ.get("isolated"):
             env["GH_TOKEN"] = open(TOKEN_FILE).read().strip()
         runner_py = (
             "import json,os,signal,subprocess,sys,time\n"
@@ -1240,6 +1291,7 @@ def cmd_run(a):
         "argv": a.command,
         "timeout": a.timeout,
         "clean": a.clean,
+        "isolated": a.isolated,
         "who": who(),
     }
     code, out = remote_call(a.machine, req, timeout=600)
@@ -1371,6 +1423,7 @@ def main():
     g.add_argument("--here", action="store_true")
     r.add_argument("--timeout", type=int, default=14400, help="秒，默认 4 小时")
     r.add_argument("--clean", action="store_true", help="跑之前清空工作树的 .build/")
+    r.add_argument("--isolated", action="store_true", help="不给容器 SSH 钥匙和 GitHub token，依赖缓存和工作树另放一份")
     r.add_argument("--no-wait", action="store_true")
     for name in ("wait", "attach", "cancel"):
         sub.add_parser(name).add_argument("id")

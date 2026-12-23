@@ -1,0 +1,1584 @@
+#!/usr/bin/env python3
+"""Continuous integration on the machine pool: a new commit becomes jobs of its ci/accept, placed with `flow run`.
+
+usage: ci serve            look for commits every minute and run them (what the launchd agent runs; one instance)
+       ci once             one round of the same, then wait for the launches it began
+       ci plan [REPO]...   what the heads of now would run, where and when; starts nothing
+       ci status           the last commits and the state of their stages
+       ci release          stop the Colab nodes this program started that run no job
+       ci agent install|remove|status    the launchd agent of this user on this Mac
+
+The configuration is ci.json beside machines.json. State is one file, <state>/state.json; the commits, the files
+carried to machines (<state>/store) and the log lie beside it. Everything there but the state can be deleted.
+
+A commit is not trusted. This program executes nothing of it on the machine it runs on, but ci/accept --list and --plan
+under sandbox-exec, without network, home directory or writable files. On the pool it runs with `flow run --isolated`:
+no SSH key, no token, its own work tree and dependency cache. What its deps.json takes from a private repository is
+fetched here, by hash, from the repositories named in "carry", and given to the machine as a file of that cache.
+"""
+import argparse
+import collections
+import concurrent.futures
+import contextlib
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import logging
+import logging.handlers
+import os
+import queue
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+ROOT = os.path.dirname(os.path.realpath(__file__))
+SHA = re.compile(r"[0-9a-f]{40}")
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,60}")
+TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/+-]{0,120}")
+SKIP = 77
+ACTIVE = ("waiting", "starting", "running")
+BAD = ("failed", "error", "cancelled", "blocked")
+TAIL = 40
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x08\x0b-\x1f\x7f]")
+HIDE = [(re.compile(r"\b(?:gh[pousr]_|github_pat_|hf_|sk-)[A-Za-z0-9_-]{16,}"), "<token>"),
+        (re.compile(r"(?i)\b(authorization: *\w+|[a-z_]*(?:token|password|secret)[a-z_]*[=:]) *\S+"), r"\1 <hidden>"),
+        (re.compile(r"\b(?!127\.0\.0\.1\b)\d{1,3}(?:\.\d{1,3}){3}\b"), "<address>"),
+        (re.compile(r"/(?:home|Users)/[A-Za-z0-9_.-]+"), "~")]
+log = logging.getLogger("ci")
+
+
+class Error(Exception):
+    pass
+
+
+def die(text):
+    raise SystemExit(f"ci: {text}")
+
+
+def clean(text, n=300):
+    text = ANSI.sub("", str(text))
+    for rx, to in HIDE:
+        text = rx.sub(to, text)
+    return text[:n]
+
+
+def run(argv, timeout=120, text=True, **kw):
+    try:
+        return subprocess.run(argv, capture_output=True, text=text, timeout=timeout, **kw)
+    except subprocess.TimeoutExpired:
+        raise Error(f"{os.path.basename(argv[0])} {argv[1] if len(argv) > 1 else ''}: no answer in {timeout} s")
+
+
+def gib(text):
+    m = re.fullmatch(r"([\d.]+)\s*([MGT])i?B?", str(text or "0G"))
+    return float(m.group(1)) * {"M": 1 / 1024, "G": 1, "T": 1024}[m.group(2)] if m else 0
+
+
+def ncpus(spec):
+    return sum(int(b or a) - int(a) + 1 for a, _, b in (p.partition("-") for p in str(spec or "").split(",") if p))
+
+
+def span(s):
+    s = int(max(0, s))
+    return f"{s}s" if s < 120 else f"{s // 60}m" if s < 7200 else f"{s / 3600:.1f}h"
+
+
+def load_flow():
+    path = os.path.join(ROOT, "flow")
+    spec = importlib.util.spec_from_loader("flow", importlib.machinery.SourceFileLoader("flow", path))
+    mod = importlib.util.module_from_spec(spec)
+    old, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = old
+    if "--isolated" not in open(path).read():
+        die("the flow beside this file has no --isolated: update it from the same commit")
+    return mod
+
+
+# ---------------------------------------------------------------- what a commit says
+
+SANDBOX = """(version 1)
+(deny default)
+(allow process-exec process-fork sysctl-read file-read-metadata)
+(allow file-read* (literal "/") (subpath "/System") (subpath "/usr/lib") (subpath (param "PY"))
+  (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random"))
+(allow file-write* (literal "/dev/null"))
+"""
+
+
+class Repos:
+    """The commits, in bare repositories of our own. No work tree: nothing of a commit is written here as a file."""
+
+    def __init__(self, conf, projects, state):
+        self.conf, self.projects, self.dir = conf, projects, os.path.join(state, "git")
+        self.locks = collections.defaultdict(threading.Lock)
+
+    def git(self, name, *args, timeout=300, ok=(0,)):
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0",
+               "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=15 -o LogLevel=ERROR"}
+        r = run(["git", "-C", os.path.join(self.dir, name + ".git"), *args], timeout=timeout, env=env)
+        if r.returncode not in ok:
+            raise Error(f"git {args[0]} ({name}): {r.stderr.strip()[-200:]}")
+        return r.stdout
+
+    def heads(self, name, branches):
+        r = run(["git", "ls-remote", self.projects[name]["repo"], *(f"refs/heads/{b}" for b in branches)], timeout=60,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=15"})
+        if r.returncode:
+            raise Error(f"git ls-remote {name}: {r.stderr.strip()[-200:]}")
+        out = {}
+        for line in r.stdout.splitlines():
+            sha, _, ref = line.partition("\t")
+            if SHA.fullmatch(sha):
+                out[ref[len("refs/heads/"):]] = sha
+        return out
+
+    def fetch(self, name, sha, url=None):
+        path = os.path.join(self.dir, name + ".git")
+        with self.locks[name]:
+            if not os.path.isdir(path):
+                os.makedirs(self.dir, exist_ok=True)
+                subprocess.run(["git", "init", "-q", "--bare", path], check=True)
+            if not self.has(name, sha):
+                self.git(name, "fetch", "-q", "--no-tags", url or self.projects[name]["repo"], f"+{sha}:refs/ci/{sha}")
+
+    def has(self, name, sha):
+        return run(["git", "-C", os.path.join(self.dir, name + ".git"), "cat-file", "-e", sha + "^{commit}"]).returncode == 0
+
+    def show(self, name, sha, path):
+        """The text of a file of the commit, None when it has none."""
+        r = run(["git", "-C", os.path.join(self.dir, name + ".git"), "show", f"{sha}:{path}"])
+        return r.stdout if r.returncode == 0 else None
+
+    def about(self, name, sha):
+        at, _, subject = self.git(name, "log", "-1", "--format=%ct%x09%s", sha).strip().partition("\t")
+        return int(at), clean(subject, 120)
+
+    def changed(self, name, base, sha):
+        out = self.git(name, "diff", "--name-only", "--no-renames", "-z", base, sha)
+        return ["./" + p if p.startswith("-") else p for p in out.split("\0") if p]
+
+    def accept(self, name, sha, *args):
+        """The output of the commit's ci/accept ARGS, which runs in a sandbox."""
+        text = self.show(name, sha, "ci/accept")
+        if text is None:
+            raise Error("this commit has no ci/accept")
+        if not os.path.exists("/usr/bin/sandbox-exec"):
+            raise Error("ci/accept --list needs sandbox-exec (macOS)")
+        python = os.path.realpath(sys.executable)
+        base = re.match(r".*?/(?:Cellar|CommandLineTools|Xcode\.app)(?=/)", python)
+        prefix = base.group(0) if base else os.path.realpath(sys.base_prefix)
+        r = run(["/usr/bin/sandbox-exec", "-D", f"PY={prefix}", "-p", SANDBOX, python, "-I", "-S", "-", *args],
+                timeout=20, input=text, env={"PATH": "/usr/bin:/bin", "PYTHONIOENCODING": "utf-8"}, cwd="/")
+        if r.returncode:
+            raise Error(f"ci/accept {args[0]}: {(r.stderr.strip().splitlines() or ['exit ' + str(r.returncode)])[-1][:200]}")
+        return r.stdout[:200000]
+
+    def stages(self, name, sha):
+        try:
+            out = [s["name"] for s in json.loads(self.accept(name, sha, "--list", "--json"))]
+        except (ValueError, KeyError, TypeError):
+            raise Error("ci/accept --list --json: not a list of stages")
+        if not out or not all(isinstance(s, str) and NAME.fullmatch(s) for s in out):
+            raise Error("ci/accept --list: no stages, or a name that is none")
+        return out
+
+    def plan(self, name, sha, paths):
+        paths = paths if sum(map(len, paths)) < 200000 else ["**"]
+        return set(self.accept(name, sha, "--plan", *paths).split()) if paths else set()
+
+
+# ---------------------------------------------------------------- what a machine needs before a job
+
+# Runs on the machine. The cache is writable by containers, so a file is only ever made under a new name, opened without
+# following a link, checked, and renamed; nothing here descends below the cache's own directory or runs git in it.
+SEED = r'''
+import hashlib, json, os, stat, sys, urllib.request
+req = json.loads(sys.stdin.buffer.readline())
+base = os.path.expanduser(req["dir"])
+os.makedirs(base, exist_ok=True)
+def store(sha, chunks):
+    tmp = os.path.join(base, ".tmp-ci-%s-%s" % (sha[:16], os.urandom(6).hex()))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    h = hashlib.sha256()
+    try:
+        with os.fdopen(fd, "wb") as f:
+            for c in chunks:
+                f.write(c); h.update(c)
+        if h.hexdigest() != sha:
+            sys.exit("the file is not %s" % sha[:16])
+        os.rename(tmp, os.path.join(base, sha))
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+def reader(f):
+    return iter(lambda: f.read(1 << 20), b"")
+def regular(path):
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+if req["op"] == "have":
+    missing = []
+    for sha in req["shas"]:
+        path = os.path.join(base, sha)
+        if regular(path):
+            os.utime(path, follow_symlinks=False)
+            continue
+        other = os.path.join(os.path.expanduser(req.get("from") or base), sha)
+        if req.get("from") and regular(other):
+            store(sha, reader(open(other, "rb")))
+        else:
+            missing.append(sha)
+    print(json.dumps(missing))
+elif req["op"] == "put":
+    store(req["sha"], reader(sys.stdin.buffer))
+elif req["op"] == "url":
+    with urllib.request.urlopen(req["url"], timeout=120) as r:
+        store(req["sha"], reader(r))
+elif req["op"] == "get":
+    fd = os.open(os.path.join(base, req["sha"]), os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as f:
+        for c in reader(f):
+            sys.stdout.buffer.write(c)
+'''
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class Carrier:
+    """Files, named by their sha256, between this machine's store and the dependency caches of the machines."""
+
+    def __init__(self, conf, flow, repos, state):
+        self.conf, self.flow, self.repos, self.dir = conf, flow, repos, os.path.join(state, "store")
+        self.lock = threading.Lock()
+        os.makedirs(self.dir, exist_ok=True)
+
+    def cache(self, machine):
+        m = self.flow.machine_conf(machine)
+        main = m.get("deps_cache") or "~/deps/cache"
+        return (main, None) if m.get("colab") else (main + "-ci", main)
+
+    def remote(self, machine, req, stdin=None, stdout=None, timeout=3600):
+        cmd = f"python3 -c {shlex.quote(SEED)}"
+        argv = ["sh", "-c", cmd] if self.flow.local(machine) else [*self.flow.SSH, self.flow.route(machine), cmd]
+        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=stdout or subprocess.PIPE, stderr=subprocess.PIPE)
+        timer = threading.Timer(timeout, p.kill)
+        timer.start()
+        try:
+            with contextlib.suppress(BrokenPipeError):
+                p.stdin.write(json.dumps(req).encode() + b"\n")
+                if stdin:
+                    shutil.copyfileobj(stdin, p.stdin, 1 << 20)
+            out, err = p.communicate()
+        finally:
+            timer.cancel()
+        if p.returncode:
+            raise Error(f"{machine}: {req['op']} {req.get('sha', '')[:12]}: {clean(err.decode(errors='replace').strip()[-200:])}")
+        return out or b""
+
+    def path(self, sha):
+        return os.path.join(self.dir, sha)
+
+    def keep(self, tmp, sha=None):
+        """TMP becomes the store's file of its hash, which must be SHA when given."""
+        h = hashlib.sha256()
+        with open(tmp, "rb") as f:
+            for c in iter(lambda: f.read(1 << 20), b""):
+                h.update(c)
+        if sha and h.hexdigest() != sha:
+            os.unlink(tmp)
+            raise Error(f"a file is {h.hexdigest()[:12]}, not {sha[:12]}")
+        os.replace(tmp, self.path(h.hexdigest()))
+        return h.hexdigest()
+
+    def temp(self):
+        return os.path.join(self.dir, f".tmp-{os.urandom(8).hex()}")
+
+    def trim(self):
+        """The least recently used files go when the store is over its size."""
+        with self.lock:
+            files = sorted((os.stat(p).st_mtime, os.stat(p).st_size, p) for p in
+                           (os.path.join(self.dir, f) for f in os.listdir(self.dir)) if os.path.isfile(p))
+            left, now = sum(f[1] for f in files), time.time()
+            for at, size, p in files:
+                if left > self.conf.get("store_gib", 20) * 2 ** 30 and now - at > 7200 or \
+                        os.path.basename(p).startswith(".tmp-") and now - at > 86400:
+                    os.unlink(p)
+                    left -= size
+
+    def bundle(self, name, url, commit):
+        """The sha256 of a git bundle of COMMIT, made once: the index beside it remembers which file it is."""
+        mark = os.path.join(self.dir, f"{name}@{commit}.bundle")
+        with self.lock:
+            if os.path.exists(mark):
+                sha = open(mark).read().strip()
+                if os.path.exists(self.path(sha)):
+                    return sha
+            own = "dep-" + name
+            self.repos.fetch(own, commit, url)
+            tmp = self.temp()
+            self.repos.git(own, "bundle", "create", "-q", tmp, f"refs/ci/{commit}")
+            sha = self.keep(tmp)
+            with open(mark, "w") as f:
+                f.write(sha)
+            return sha
+
+    def signed_url(self, repo, tag, asset):
+        """A release asset's address in GitHub's storage, good for some minutes: a machine loads it without a token."""
+        token = run(["gh", "auth", "token"]).stdout.strip()
+        if not token:
+            raise Error("gh auth token: not logged in")
+        head = {"Authorization": f"Bearer {token}", "User-Agent": "curryflow-ci"}
+        api = "https://api.github.com"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f"{api}/repos/{repo}/releases/tags/{tag}", headers=head), timeout=60) as r:
+                found = [a["url"] for a in json.load(r)["assets"] if a["name"] == asset]
+            if not found:
+                raise Error(f"{repo} {tag} has no asset {asset}")
+            req = urllib.request.Request(found[0], headers={**head, "Accept": "application/octet-stream"})
+            urllib.request.build_opener(NoRedirect).open(req, timeout=60)
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308) and e.headers.get("Location"):
+                return e.headers["Location"]
+            raise Error(f"{repo} {tag} {asset}: HTTP {e.code}")
+        except (OSError, ValueError, KeyError) as e:
+            raise Error(f"{repo} {tag} {asset}: {type(e).__name__}")
+        raise Error(f"{repo} {tag} {asset}: no redirect to its storage")
+
+    def needs(self, project, sha, stages, given=(), dep=None):
+        """What the stages (the entry DEP alone, when given) take from deps.json, on Linux: (files anyone can load [sha256], private release assets
+        [(sha256, repo, tag, asset)], private commits [(entry, url, commit)]). Entries in GIVEN are not taken."""
+        text = self.repos.show(project, sha, "deps.json")
+        carry, nested = self.conf.get("carry") or [], self.conf.get("nested") or {}
+        public, assets, commits = set(), {}, {}
+
+        def walk(text, wanted, depth):
+            try:
+                deps = json.loads(text)["deps"]
+                names = [n for n, e in deps.items() if e.get("on") != "darwin" and wanted(e)]
+                seen = set()
+                while names:
+                    n = names.pop()
+                    if n in seen or n not in deps:
+                        continue
+                    seen.add(n)
+                    if n in given:
+                        continue
+                    e = deps[n]
+                    names += e.get("requires") or []
+                    src = str(e.get("source") or "")
+                    gh = re.fullmatch(r"gh:([\w.-]+/[\w.-]+)@(.+)/([^/]+)", src)
+                    git = re.fullmatch(r"git:(?:git@github\.com:|https://github\.com/)([\w.-]+/[\w.-]+?)(?:\.git)?@([0-9a-f]{40})", src)
+                    if re.fullmatch(r"[0-9a-f]{64}", str(e.get("sha256"))):
+                        public.add(e["sha256"])
+                        if gh and gh.group(1) in carry and TAG.fullmatch(gh.group(2)) and NAME.fullmatch(gh.group(3)):
+                            assets[e["sha256"]] = gh.groups()
+                    if git and git.group(1) in carry and NAME.fullmatch(n):
+                        url = f"git@github.com:{git.group(1)}.git"
+                        commits[n, git.group(2)] = url
+                        if n in nested and depth == 0 and e.get("build"):
+                            self.repos.fetch("dep-" + n, git.group(2), url)
+                            walk(self.repos.show("dep-" + n, git.group(2), "deps.json"),
+                                 lambda x: nested[n] in (x.get("for") or []), 1)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                raise Error("deps.json is not what tools/provision reads")
+
+        if text is not None:
+            entry = json.loads(text)["deps"].get(dep) if dep else None
+            walk(text, lambda e: e == entry if dep else set(e.get("stages") or []) & set(stages), 0)
+        return sorted(public), [(s, *a) for s, a in sorted(assets.items())], [(n, u, c) for (n, c), u in sorted(commits.items())]
+
+    def give(self, machine, job, given, artifacts):
+        """Everything the job takes, into MACHINE's cache. Returns the bundles its script imports."""
+        public, assets, commits = self.needs(job["project"], job["sha"], job["todo"], given, job["spec"].get("dep"))
+        bundles = [(n, c, self.bundle(n, u, c)) for n, u, c in commits]
+        where, main = self.cache(machine)
+        shas = sorted({*public, *(b[2] for b in bundles), *artifacts})
+        out = self.remote(machine, {"op": "have", "dir": where, "from": main, "shas": shas}, timeout=1800)
+        missing = set(json.loads(out))
+        for asset in assets:
+            if asset[0] in missing:
+                self.remote(machine, {"op": "url", "dir": where, "sha": asset[0], "url": self.signed_url(*asset[1:])})
+        for s in [b[2] for b in bundles] + list(artifacts):
+            if s in missing:
+                if not os.path.exists(self.path(s)):
+                    raise Error(f"lost file {s}")
+                with open(self.path(s), "rb") as f:
+                    self.remote(machine, {"op": "put", "dir": where, "sha": s}, stdin=f)
+                os.utime(self.path(s))
+        return bundles
+
+    def take(self, machine, sha):
+        """SHA from MACHINE's cache into the store."""
+        if os.path.exists(self.path(sha)):
+            return
+        tmp = self.temp()
+        with open(tmp, "wb") as f:
+            self.remote(machine, {"op": "get", "dir": self.cache(machine)[0], "sha": sha}, stdout=f)
+        self.keep(tmp, sha)
+
+
+# ---------------------------------------------------------------- the pool
+
+class Pool:
+    """flow and the Colab command, as programs."""
+
+    def __init__(self, conf, flow, carrier):
+        self.conf, self.flow, self.carrier = conf, flow, carrier
+        self.colab = shutil.which("colab") or os.path.expanduser("~/.local/bin/colab")
+
+    def ls(self, machines):
+        """{machine: [job]} of the machines that answer."""
+        r = run([sys.executable, os.path.join(ROOT, "flow"), "ls", "--json", *(x for m in machines for x in ("--machine", m))], timeout=150)
+        if r.returncode:
+            raise Error(f"flow ls: {r.stderr.strip()[-200:]}")
+        d = json.loads(r.stdout)
+        return {m: [j for j in d["running"] + d["done"] if j["machine"] == m] for m in machines if m not in d["unreachable"]}
+
+    def run(self, job, machine, slot, script):
+        argv = [sys.executable, os.path.join(ROOT, "flow"), "run", "--machine", machine, "--slot", slot, "--project", job["project"],
+                "--commit", job["sha"], "--timeout", str(int(job["spec"]["hours"] * 3600)), "--isolated", "--no-wait",
+                *(["--clean"] if job.get("clean") else []), "--", script]
+        r = run(argv, timeout=3600, env={**os.environ, "CF_WHO": job["tag"]}, cwd="/")
+        rid = (r.stdout.strip().splitlines() or [""])[-1]
+        if r.returncode or not re.fullmatch(re.escape(machine) + r":[\w-]+", rid):
+            raise Error(clean((r.stderr.strip().splitlines() or ["flow run: no answer"])[-1]))
+        return rid.split(":", 1)[1]
+
+    def log(self, machine, rid):
+        r = run([sys.executable, os.path.join(ROOT, "flow"), "log", f"{machine}:{rid}", "-n", "600"], timeout=120)
+        if r.returncode:
+            raise Error(f"flow log {machine}:{rid}: exit {r.returncode}")
+        return r.stdout + r.stderr
+
+    def sessions(self):
+        r = run([self.colab, "sessions"], timeout=60)
+        if r.returncode:
+            raise Error("colab sessions: " + clean((r.stderr or r.stdout).strip()[-160:]))
+        return set(re.findall(r"^\[([\w.-]+)\]", ANSI.sub("", r.stdout), re.M))
+
+    def balance(self):
+        r = run([self.colab, "usage"], timeout=60)
+        m = re.search(r"balance:\s*([\d.,]+)", r.stdout)
+        if r.returncode or not m:
+            raise Error("colab usage: no balance")
+        return float(m.group(1).replace(",", ""))
+
+    def new(self, node):
+        r = run([self.colab, "new", "-s", node, "--high-mem"], timeout=300)
+        if r.returncode:
+            raise Error("colab new: " + clean((r.stderr or r.stdout).strip()[-160:]))
+
+    def stop(self, node):
+        r = run([self.colab, "stop", "-s", node], timeout=120)
+        if r.returncode:
+            raise Error("colab stop: " + clean((r.stderr or r.stdout).strip()[-160:]))
+
+
+# ---------------------------------------------------------------- a job
+
+PRELUDE = r'''set -u
+export CI=1 OUT_CI=$PWD/.build/ci; rm -rf "$OUT_CI"; mkdir -p "$OUT_CI"
+ci_git() {  # ENTRY COMMIT FILE: a private commit deps.json names, where tools/provision looks for it
+    local r=$CF_DEPS_CACHE/git/$1.git
+    mkdir -p "$CF_DEPS_CACHE/git" "$CF_DEPS_CACHE/locks"
+    ( flock 9; [ -d "$r" ] || git init -q --bare "$r"
+      git -c safe.directory='*' --git-dir "$r" cat-file -e "$2^{commit}" 2> /dev/null ||
+        git -c safe.directory='*' --git-dir "$r" fetch -q "$CF_DEPS_CACHE/$3" "+refs/ci/$2:refs/ci/$2" ) 9> "$CF_DEPS_CACHE/locks/$1.lock"
+}
+ci_in() {  # NAME FILE: another job's result, in $OUT_CI/NAME
+    [ "$(sha256sum < "$CF_DEPS_CACHE/$2" | cut -c1-64)" = "$2" ] && mkdir -p "$OUT_CI/$1" && tar -xzf "$CF_DEPS_CACHE/$2" -C "$OUT_CI/$1"
+}
+ci_out() {  # DIRECTORY NAME...: this job's result, into the cache
+    local d=$1 t=$CF_DEPS_CACHE/.tmp-ci-$CF_JOB h n; shift
+    ( cd "$d" && for n in "$@"; do [ ! -e "$n" ] || printf '%s\0' "$n"; done | tar --null -T - --sort=name -cf - ) | gzip -1n > "$t" || return 1
+    h=$(sha256sum "$t" | cut -c1-64); n=$(stat -c %s "$t"); mv "$t" "$CF_DEPS_CACHE/$h"; echo "CI-ARTIFACT $h $n"
+}
+ci_bad=0 ci_stop=0 ci_all=
+ci_mark() { echo "CI-STAGE $1 $2 $3"; ci_all="$ci_all$1 $2 $3
+"; }
+ci_stage() {  # NAME LOG COMMAND...
+    local s=$1 l=$2 t rc; shift 2
+    [ $ci_stop = 0 ] || { ci_mark "$s" notrun 0; return 1; }
+    t=$(date +%s); "$@"; rc=$?
+    case $rc in 0|77) ;; *) ci_bad=1; echo "CI-LOG $s"; tail -n 40 "$l" 2> /dev/null; echo CI-LOG-END ;; esac
+    ci_mark "$s" $rc $(( $(date +%s) - t )); return $rc
+}
+'''
+EPILOGUE = '''
+printf '%s' "$ci_all" | sed 's/^/CI-STAGE /'
+exit $ci_bad
+'''
+# An entry of deps.json built from the commit it pins with the candidates in place of what it requires.
+BUILD_DEP = r'''
+import json, os, subprocess, sys
+name, out = sys.argv[1], os.path.abspath(sys.argv[2])
+e = json.load(open("deps.json"))["deps"][name]
+commit = e["source"].rsplit("@", 1)[1]
+work = os.path.abspath(".build/ci/src"); os.makedirs(work); os.makedirs(out)
+repo = os.path.join(os.environ["CF_DEPS_CACHE"], "git", name + ".git")
+p = subprocess.Popen(["git", "-c", "safe.directory=*", "--git-dir", repo, "archive", commit], stdout=subprocess.PIPE)
+subprocess.run(["tar", "-x", "-C", work], stdin=p.stdout, check=True)
+env = {**os.environ, "ROOT": os.getcwd(), "OUT": out}
+for r in e.get("requires", []):
+    env["DEP_" + r.upper().replace("-", "_")] = os.environ["CURRYGPU_DEV_" + r.upper().replace("-", "_")]
+for c in e["build"]:
+    subprocess.run(["bash", "-o", "pipefail", "-c", c], cwd=work, env=env, check=True)
+subprocess.run(["bash", "-c", e.get("check", "true")], cwd=out, env=env, check=True)
+'''
+
+
+def script(job, bundles, inputs):
+    """The command of a job: its inputs, its stages one after the other, its result."""
+    q, s = shlex.quote, [f"# {job['project']} {' '.join(job['todo'])}", PRELUDE]
+    for name, commit, sha in bundles:
+        s.append(f"ci_git {q(name)} {commit} {sha} || exit 98")
+    for var, sha in inputs.items():
+        s.append(f"ci_in {q(var)} {sha} || exit 98; export {var}=$OUT_CI/{q(var)}")
+    if job.get("shard"):
+        s.append(f"export CI_SHARD={job['shard']}")
+    art = job["spec"].get("artifact")
+    if job["spec"].get("dep"):
+        s.append(f"ci_dep() {{ python3 -c {q(BUILD_DEP)} {q(job['spec']['dep'])} \"$OUT_CI/out\" > \"$OUT_CI/dep.log\" 2>&1; }}")
+        s.append(f"ci_stage {q(job['name'])} \"$OUT_CI/dep.log\" ci_dep && {{ ci_out \"$OUT_CI/out\" . || ci_bad=1; }}")
+        return "\n".join(s) + EPILOGUE
+    for stage in job["todo"]:
+        s.append(f"ci_stage {q(stage)} .build/accept/{q(stage)}.log ci/accept --stage {q(stage)}")
+        if stage == "build":        # without it the others say nothing new
+            out = f"ci_out .build {' '.join(map(q, art))} || ci_bad=1" if art else ":"
+            s.append(f"case $? in 0) {out} ;; 77) ;; *) ci_stop=1 ;; esac")
+    return "\n".join(s) + EPILOGUE
+
+
+def parse(text):
+    """({stage: (code or "notrun", seconds)}, {stage: last lines}, (sha256, size) of the result) of a job's log."""
+    marks, tails, art, now = {}, {}, None, None
+    for line in text.splitlines():
+        m = re.match(r"CI-(STAGE|LOG|ARTIFACT) (\S+)(?: (\S+))?(?: (\d+))?$", line)
+        if line == "CI-LOG-END":
+            now = None
+        elif not m:
+            if now:
+                tails[now].append(clean(line))
+        elif m.group(1) == "STAGE" and m.group(3) and (m.group(3) == "notrun" or m.group(3).isdigit()):
+            marks[m.group(2)] = (m.group(3) if m.group(3) == "notrun" else int(m.group(3)), int(m.group(4) or 0))
+            now = None
+        elif m.group(1) == "LOG":
+            now = m.group(2)
+            tails[now] = []
+        elif m.group(1) == "ARTIFACT" and re.fullmatch(r"[0-9a-f]{64}", m.group(2)):
+            art = (m.group(2), int(m.group(3) or 0))
+    return marks, {k: v[-TAIL:] for k, v in tails.items()}, art
+
+
+# ---------------------------------------------------------------- the service
+
+class Service:
+    def __init__(self, conf, flow, repos, carrier, pool, state_dir, clock=time.time, inline=False):
+        self.conf, self.flow, self.repos, self.carrier, self.pool = conf, flow, repos, carrier, pool
+        self.dir, self.clock, self.inline = state_dir, clock, inline
+        self.path = os.path.join(state_dir, "state.json")
+        self.state = {"heads": {}, "runs": [], "passed": {}, "artifacts": {}, "nodes": {}, "last_slot": {}, "seq": 0,
+                      "cool": {}, "posted": {}, "errors": {}}
+        if os.path.exists(self.path):
+            self.state.update(json.load(open(self.path)))
+        self.busy = set()              # keys of jobs and nodes a thread of this process is at work for
+        self.done = queue.Queue()      # what those threads bring back: functions the main thread calls
+        self.workers = concurrent.futures.ThreadPoolExecutor(8)
+        self.sent = (None, 0)
+        self.seen = {}                 # machine: jobs of the last flow ls
+        self.online = True             # GitHub answered in this round
+        self.active = None             # names of the Colab sessions, None when unknown
+
+    # -------- small things
+
+    def save(self):
+        tmp = self.path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.state, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)
+
+    def trouble(self, what, err=None):
+        """An error of the service itself: shown on the page until the same thing works again."""
+        if err is None:
+            self.state["errors"].pop(what, None)
+        else:
+            if what not in self.state["errors"]:
+                log.warning("%s: %s", what, err)
+            self.state["errors"][what] = {"at": int(self.clock()), "text": clean(err)}
+
+    @contextlib.contextmanager
+    def guarded(self, what):
+        try:
+            yield
+            self.trouble(what)
+        except (Error, OSError, ValueError, KeyError, subprocess.SubprocessError, SystemExit) as e:
+            self.trouble(what, f"{type(e).__name__}: {e}" if not isinstance(e, Error) else e)
+
+    def later(self, key, work, then):
+        """WORK in a thread; THEN(result, error) in the main one."""
+        self.busy.add(key)
+
+        def body():
+            try:
+                res, err = work(), None
+            except (Error, OSError, ValueError, KeyError, subprocess.SubprocessError, SystemExit) as e:
+                res, err = None, str(e) or type(e).__name__
+            except Exception as e:
+                log.exception("%s", key)
+                res, err = None, f"{type(e).__name__}: {e}"
+
+            def finish():
+                self.busy.discard(key)
+                then(res, err)
+            self.done.put(finish)
+        if self.inline:
+            body()
+            self.done.get()()
+        else:
+            self.workers.submit(body)
+
+    def jobs(self, *states):
+        for r in self.state["runs"]:
+            for j in r["jobs"]:
+                if not states or j["state"] in states:
+                    yield r, j
+
+    # -------- commits become runs
+
+    def spec(self, s):
+        return {"threads": 32, "mem": 30, "hours": 2, **self.conf.get("defaults", {}), **s}
+
+    def add_run(self, kind, repo, branch, sha, jobs, **more):
+        self.state["seq"] += 1
+        r = {"id": self.state["seq"], "kind": kind, "repo": repo, "branch": branch, "sha": sha, "at": int(self.clock()),
+             "jobs": jobs, **more}
+        for j in jobs:
+            j.update(state="waiting", queued=r["at"], todo=list(j["stages"]), res={}, tries=[], failures=0, lost=0,
+                     errors=0, avoid=[])
+        self.state["runs"].append(r)
+        log.info("run %d: %s %s %s: %s", r["id"], kind, repo or "", (sha or "")[:9], ", ".join(j["name"] for j in jobs) or "nothing to run")
+        return r
+
+    def commit_jobs(self, repo, branch, sha, full):
+        """(jobs, {stage not run: why}) of a commit. A stage runs when the files changed since the last commit it passed
+        on are ones ci/accept --plan runs it for; FULL runs all, the nightly ones too."""
+        listed, conf = self.repos.stages(repo, sha), self.conf["repos"][repo]
+        passed, plans, off = self.state["passed"].get(repo, {}).get(branch, {}), {}, {}
+        need = set(listed)
+        if not full:
+            for s in listed:
+                base = passed.get(s)
+                if base and base not in plans:
+                    try:
+                        plans[base] = self.repos.plan(repo, sha, self.repos.changed(repo, base, sha))
+                    except Error as e:
+                        log.warning("%s %s: every stage runs, no plan: %s", repo, sha[:9], e)
+                        plans[base] = set(listed)
+                if base and s not in plans[base]:
+                    need.discard(s)
+                    off[s] = f"same as {base[:9]}"
+        jobs, named = [], set()
+        for name, spec in conf.get("jobs", {}).items():
+            named.update(spec["stages"])
+            if spec.get("off") or spec.get("nightly") and not full:
+                off.update({s: spec.get("off") or "nightly" for s in spec["stages"] if s in need})
+                continue
+            stages = [s for s in spec["stages"] if s in need]
+            if stages:
+                jobs += self.shards({"name": name, "project": repo, "sha": sha, "stages": stages, "spec": self.spec(spec)})
+        jobs += [{"name": s, "project": repo, "sha": sha, "stages": [s], "spec": self.spec({})} for s in listed if s in need - named]
+        return jobs, off
+
+    def shards(self, job):
+        n = job["spec"].get("shards", 1)
+        if n < 2 or not self.conf.get("shards_known") and "CI_SHARD" not in (self.repos.show(job["project"], job["sha"], "ci/stage.sh") or ""):
+            return [job]
+        return [{**job, "name": f"{job['name']}-{i}of{n}", "shard": f"{i}/{n}"} for i in range(1, n + 1)]
+
+    def on_commit(self, repo, branch, sha, kind="commit"):
+        full = kind == "nightly"
+        self.repos.fetch(repo, sha)
+        at, subject = self.repos.about(repo, sha)
+        more = {"subject": subject, "committed": at, "off": {}}
+        try:
+            jobs, more["off"] = self.commit_jobs(repo, branch, sha, full)
+        except Error as e:
+            jobs, more["error"] = [], clean(e)
+        if not full:
+            for r in self.state["runs"]:
+                if r["kind"] == "commit" and (r["repo"], r["branch"]) == (repo, branch):
+                    self.supersede(r)
+        for j in jobs:
+            j["clean"] = full
+        r = self.add_run(kind, repo, branch, sha, jobs, **more)
+        c = self.conf.get("combined") or {}
+        trigger = c.get("trigger_stage")
+        if not full and repo in c.get("repos", []) and branch == "main" and \
+                (not trigger or "error" in more or any(trigger in j["stages"] for j in jobs)):
+            self.state["combined_due"] = True
+        return r
+
+    def supersede(self, r):
+        for j in r["jobs"]:
+            if j["state"] == "waiting":
+                j["state"] = "failed" if j["failures"] else "superseded"
+
+    def on_combined(self, kind="combined"):
+        c = self.conf["combined"]
+        heads = {p: self.state["heads"][p]["main"] for p in c["repos"]}
+        jobs = []
+        for name, s in c["jobs"].items():
+            if s.get("nightly") and kind != "nightly":
+                continue
+            jobs += self.shards({"name": name, "project": s["project"], "sha": heads[s["project"]],
+                                 "stages": list(s.get("stages") or [name]), "spec": self.spec(s), "clean": kind == "nightly"})
+        return self.add_run(kind, "", "main", "", jobs, heads=heads)
+
+    def look(self):
+        """New heads of the configured branches."""
+        repos = self.conf["repos"]
+
+        def one(name):
+            try:
+                return name, self.repos.heads(name, repos[name].get("branches", ["main"])), None
+            except (Error, OSError) as e:
+                return name, {}, e
+        with concurrent.futures.ThreadPoolExecutor(len(repos)) as ex:
+            found = list(ex.map(one, repos))
+        self.online = any(err is None for _, _, err in found)
+        for name, heads, err in found:
+            self.trouble(f"commits of {name}", err)
+            for branch, sha in heads.items():
+                known = self.state["heads"].setdefault(name, {})
+                if known.get(branch) != sha:
+                    with self.guarded(f"commit of {name}"):
+                        self.on_commit(name, branch, sha)
+                        known[branch] = sha
+        c = self.conf.get("combined")
+        if c and self.state.get("combined_due") and all(self.state["heads"].get(p, {}).get("main") for p in c["repos"]) and \
+                not any(r["kind"] == "combined" for r, _ in self.jobs(*ACTIVE)):
+            self.state["combined_due"] = False
+            self.on_combined()
+
+    def nightly(self):
+        at = (self.conf.get("nightly") or {}).get("at")
+        t = time.localtime(self.clock())
+        today = time.strftime("%Y-%m-%d", t)
+        if not at or self.state.get("nightly") == today:
+            return
+        late = t.tm_hour * 60 + t.tm_min - int(at[:2]) * 60 - int(at[3:])
+        if not 0 <= late < 360 or not self.state["heads"]:
+            return
+        self.state["nightly"] = today
+        for name in self.conf["repos"]:
+            with self.guarded(f"nightly of {name}"):
+                self.on_commit(name, "main", self.state["heads"][name]["main"], "nightly")
+        if self.conf.get("combined"):
+            with self.guarded("nightly combined check"):
+                self.on_combined("nightly")
+
+    # -------- jobs that run
+
+    def is_colab(self, machine):
+        return bool(self.flow.machine_conf(machine).get("colab"))
+
+    def poll(self):
+        """What became of the jobs that run, and of the launches whose answer was lost."""
+        mine = list(self.jobs("starting", "running"))
+        wait = [j for _, j in self.jobs("waiting")]
+        machines = {j["place"][0] for _, j in mine if self.key(j) not in self.busy}
+        if wait:
+            machines |= {p["machine"] for p in self.conf["places"]}
+        nodes = self.state["nodes"]
+        self.active = None
+        if nodes or any(j["spec"].get("colab") for j in wait):
+            with self.guarded("colab sessions"):
+                self.active = self.pool.sessions()
+        if self.active is not None:
+            starting = {j["place"][0] for _, j in mine if self.key(j) in self.busy}
+            for n in [n for n in nodes if n not in self.active and n not in starting and "node:" + n not in self.busy]:
+                log.warning("Colab node %s is gone", n)
+                nodes.pop(n)
+        machines |= set(nodes)
+        # A session that is gone must not be asked: ssh to it would start a new one.
+        machines = {m for m in machines if not self.is_colab(m) or m in nodes and m in (self.active or ())}
+        self.seen, down = {}, self.state.setdefault("down", {})
+        if not self.online:              # it is this machine that is cut off: nobody else is down
+            down.clear()
+            return
+        if machines:
+            with self.guarded("flow ls"):
+                self.seen = self.pool.ls(sorted(machines))
+            for m in machines:
+                down.pop(m, None) if m in self.seen else down.setdefault(m, int(self.clock()))
+        for r, j in mine:
+            if self.key(j) in self.busy:
+                continue
+            m = j["place"][0]
+            if m not in self.seen:
+                since = self.state.get("down", {}).get(m, self.clock())
+                if self.is_colab(m):
+                    if self.active is not None and m not in self.active:
+                        self.requeue(r, j, "the Colab node is gone", started=j["state"] == "running")
+                    elif self.clock() - since > 300:
+                        self.requeue(r, j, "the Colab node does not answer")
+                elif self.clock() - since > self.conf.get("lost_after", 7200):
+                    self.requeue(r, j, f"{m} does not answer")
+                continue
+            found = next((x for x in self.seen[m] if x.get("who") == j["tag"]), None)
+            if found is None:
+                self.requeue(r, j, "not on the machine", started=j["state"] == "running")
+                continue
+            if j["state"] == "starting":
+                log.info("%s: found on %s after its launch gave no answer", j["tag"], m)
+                j.update(state="running", id=found["id"], started=found["start"])
+            if found.get("reason") == "lost":
+                self.requeue(r, j, found.get("note") or "lost")
+            elif found.get("reason") or len(j["todo"]) > 1 or self.makes(j) and not j.get("art"):
+                self.read(r, j, found)
+
+    def key(self, j):
+        return j.get("tag") or ""
+
+    def read(self, r, j, found):
+        """The log of a job: the stages it has behind it and, when it ended, its verdict."""
+        m, ended, wants = j["place"][0], bool(found.get("reason")), self.makes(j) and not j.get("art")
+
+        def work():
+            text = self.pool.log(m, found["id"])
+            art = parse(text)[2]
+            if art and wants and self.is_colab(m):     # the node can be gone when somebody needs it
+                self.carrier.take(m, art[0])
+            return text
+
+        def then(text, err):
+            if j["state"] != "running":
+                return
+            self.trouble(f"log of {m}", err)
+            if err:
+                j["unread"] = j.get("unread", 0) + 1
+                if ended and self.is_colab(m) and j["unread"] >= 3:
+                    self.requeue(r, j, "its log or result could not be fetched")
+                return
+            marks, tails, art = parse(text)
+            if art and wants:
+                j["art"] = art[0]
+                self.state["artifacts"][j["art_key"]] = {"sha": art[0], "size": art[1], "machine": m, "at": int(self.clock()), "run": r["id"],
+                                                         "stages": [s for s in j["stages"] if marks.get(s, (1,))[0] == 0] or j["stages"]}
+            for s in j["todo"]:
+                if s in marks and (marks[s][0] != "notrun" or ended):
+                    self.verdict(r, j, s, marks[s], tails.get(s))
+            if ended:
+                self.ended(r, j, found, text)
+        self.later(self.key(j), work, then)
+
+    def verdict(self, r, j, stage, mark, tail, note=None):
+        code, secs = mark
+        old = j["res"].get(stage, {})
+        first = old.get("first")
+        if old.get("try") == len(j["tries"]):
+            return
+        res = {"try": len(j["tries"]), "secs": secs, "where": j["place"][0]}
+        if code == 0:
+            res["state"] = "flaky" if first else "passed"
+        elif code == SKIP:
+            res["state"] = "skipped"
+        elif code == "notrun":
+            res["state"] = "blocked"
+        else:
+            res.update(state="failed", tail=tail or [], note=note or f"exit {code}")
+            first = first or {"tail": tail or [], "note": res["note"], "where": res["where"]}
+        if first:
+            res["first"] = first
+        j["res"][stage] = res
+
+    def ended(self, r, j, found, text):
+        t = j["tries"][-1]
+        t.update(secs=found.get("secs"), code=found.get("code"), reason=found["reason"])
+        last = [clean(x) for x in text.splitlines()[-TAIL:]]
+        missing = [s for s in j["todo"] if j["res"].get(s, {}).get("try") != len(j["tries"])]
+        if found["reason"] == "cancelled":
+            for s in missing:
+                self.verdict(r, j, s, (143, 0), last, "cancelled by hand")
+            self.close(r, j, "cancelled")
+            return
+        if found["code"] == 98 and missing == j["todo"]:       # its inputs did not arrive whole: not the commit's doing
+            self.requeue(r, j, "inputs: " + (last or [""])[-1], started=False)
+            return
+        for i, s in enumerate(missing):
+            why = f"timeout after {span(found.get('secs') or 0)}" if found["reason"] == "timeout" else found.get("note") or f"ended with {found.get('code')}"
+            self.verdict(r, j, s, (found.get("code") or 1, 0) if i == 0 else ("notrun", 0), last, why)
+        bad = [s for s in j["todo"] if j["res"][s]["state"] in ("failed", "blocked")]
+        if not bad and self.makes(j) and not j.get("art"):
+            bad = j["todo"][:1]
+            j["res"][bad[0]].update(state="failed", note="made no result", tail=last)
+        if not bad:
+            self.close(r, j, "passed")
+            return
+        j["failures"] += 1
+        if j["failures"] == 1 and j["spec"].get("retry", True) and not self.replaced(r):
+            log.info("%s: %s failed, once more", j["tag"], ", ".join(bad))
+            j.update(state="waiting", todo=bad, queued=int(self.clock()))
+        else:
+            self.close(r, j, "failed")
+
+    def replaced(self, r):
+        return r["kind"] == "commit" and any(x["kind"] == "commit" and (x["repo"], x["branch"]) == (r["repo"], r["branch"])
+                                             and x["id"] > r["id"] for x in self.state["runs"])
+
+    def close(self, r, j, state):
+        j["state"], j["end"] = state, int(self.clock())
+        self.touch_node(j)
+        log.info("%s: %s (%s)", j.get("tag") or f"{r['id']}/{j['name']}", state, ", ".join(f"{s} {v['state']} {span(v['secs'])}" for s, v in j["res"].items()))
+        if r["repo"] and r["kind"] != "combined":
+            for s in j["stages"]:
+                every = [x["res"].get(s, {}).get("state") for x in r["jobs"] if s in x["stages"]]
+                if all(v in ("passed", "flaky") for v in every):
+                    base = self.state["passed"].setdefault(r["repo"], {}).setdefault(r["branch"], {})
+                    ids = self.state.setdefault("passed_run", {})
+                    if ids.get(f"{r['repo']}/{r['branch']}/{s}", 0) <= r["id"]:
+                        base[s], ids[f"{r['repo']}/{r['branch']}/{s}"] = r["sha"], r["id"]
+
+    def touch_node(self, j):
+        n = self.state["nodes"].get((j.get("place") or [""])[0])
+        if n:
+            n["used"] = int(self.clock())
+
+    def requeue(self, r, j, why, started=True):
+        """Back to the queue: what happened was not the commit's doing."""
+        m = j["place"][0]
+        log.warning("%s: back to the queue: %s: %s", j["tag"], m, why)
+        t = j["tries"][-1]
+        t.update(reason="lost" if started else "not started", note=clean(why), secs=int(self.clock()) - t["at"])
+        self.touch_node(j)
+        # An attempt that is put back leaves no verdict but of stages it finished.
+        j["todo"] = [s for s in j["todo"] if j["res"].get(s, {}).get("state") not in ("passed", "flaky", "skipped")]
+        if "build" in j["stages"] and "build" not in j["todo"] and self.makes(j) and not j.get("art"):
+            j["todo"].insert(0, "build")
+        if not j["todo"]:
+            self.close(r, j, "passed")
+            return
+        if started:
+            j["lost"] += 1
+            j["avoid"].append(m)
+        else:
+            j["errors"] += 1
+            self.state["cool"][m] = int(self.clock()) + 60 * min(10, 2 ** j["errors"])
+            if self.is_colab(m):
+                j["avoid"].append(m)
+        j["queued"] = int(self.clock())
+        j["state"] = "waiting"
+        if self.replaced(r):
+            j["state"] = "superseded"
+        elif j["errors"] >= 8 or j["lost"] >= 6:
+            j["state"], j["note"] = "error", clean(why)
+
+    # -------- jobs that wait
+
+    def makes(self, j):
+        return bool(j["spec"].get("artifact") or j["spec"].get("dep"))
+
+    def ready(self, r, j):
+        """True, or why the job waits, or None when it never can run. Sets the results it takes."""
+        inputs = {}
+        for var, name in (j["spec"].get("uses") or {}).items():
+            src = next((x for x in r["jobs"] if x["name"] == name), None)
+            if src and src.get("art"):
+                inputs[var] = src["art"]
+            elif src is None or src["state"] not in ACTIVE:
+                return None
+            else:
+                return f"waits for {name}"
+        j["inputs"] = inputs
+        if self.makes(j) and not j.get("art"):
+            what = [j["project"], j["sha"], j["spec"].get("dep"), j["spec"].get("artifact"), sorted(inputs.items())]
+            j["art_key"] = hashlib.sha256(json.dumps(what).encode()).hexdigest()[:24]
+            since = r["at"] if r["kind"] == "nightly" else 0
+            old = self.state["artifacts"].get(j["art_key"])
+            if old and old["at"] >= since and set(j["todo"]) <= set(old["stages"]):
+                j["art"] = old["sha"]
+                for s in j["todo"]:
+                    j["res"][s] = {"state": "passed", "secs": 0, "where": old["machine"], "try": 0, "note": f"built by run {old['run']}"}
+                self.close(r, j, "passed")
+                return "done"
+            for r2, k in self.jobs(*ACTIVE):
+                if k is not j and k.get("art_key") == j["art_key"] and not k.get("art") and set(j["todo"]) <= set(k["stages"]) and \
+                        (k["state"] != "waiting" or (r2["id"], r2["jobs"].index(k)) < (r["id"], r["jobs"].index(j))) and \
+                        (r["kind"] != "nightly" or r2["kind"] == "nightly"):
+                    return f"run {r2['id']} builds the same"
+        return True
+
+    def rooms(self):
+        """{machine: {slot: conf}} the configuration lets us take now, already without those kept for work by hand."""
+        out = {}
+        for p in self.conf["places"]:
+            m = p["machine"]
+            if m not in self.seen or self.state["cool"].get(m, 0) > self.clock():
+                continue
+            conf = self.flow.machine_conf(m)
+            slots = conf["slots"]
+            kept = lambda s: slots[s].get("owner") or str(slots[s].get("note") or "").startswith("专供")
+            running = [x for x in self.seen[m] if not x.get("reason")]
+            ids = {x.get("who") for x in running}
+            taken = {x.get("slot") for x in running}
+            threads = ncpus(conf["pool"]["cpus"]) - sum(x.get("threads") or 0 for x in running)
+            mem = gib(conf["pool"]["mem"]) - sum(gib(x.get("mem")) for x in running)
+            for _, j in self.jobs("starting", "running"):
+                if j["place"][0] == m and j["tag"] not in ids and j["place"][1] not in taken:
+                    taken.add(j["place"][1])
+                    threads, mem = threads - slots[j["place"][1]]["threads"], mem - gib(slots[j["place"][1]]["mem"])
+            for s, c in slots.items():
+                if kept(s) and s not in taken:
+                    threads, mem = threads - (c.get("threads") or ncpus(c.get("cpus"))), mem - gib(c.get("mem"))
+            free = [s for s in slots if s not in taken and not kept(s)]
+            size = lambda s: slots[s].get("threads") or ncpus(slots[s].get("cpus"))
+            ours = {s: slots[s] for s in p["slots"] if s in free}
+            # Slots can share CPUs: as many are free as there are threads and memory for.
+            big, bigm = max([size(s) for s in free] or [1]), max([gib(slots[s].get("mem")) for s in free] or [1])
+            n = int(min(len(free), threads // big, mem // bigm)) - p.get("keep_free", 1)
+            if n > 0 and ours:
+                out[m] = {"n": n, "slots": ours}
+        return out
+
+    def order(self, r, j):
+        return ({"commit": 0, "combined": 1, "nightly": 2}[r["kind"]], j["queued"], r["id"], r["jobs"].index(j))
+
+    def place(self):
+        todo = []
+        for r, j in sorted(self.jobs("waiting"), key=lambda x: self.order(*x)):
+            ok = self.ready(r, j)
+            j["why"] = ok if isinstance(ok, str) else None
+            if ok is None:
+                j["state"] = "blocked"
+                for s in j["todo"]:
+                    j["res"].setdefault(s, {"state": "blocked", "secs": 0, "where": "", "note": "what it takes was not built"})
+            elif ok is True:
+                todo.append((r, j))
+        colab = [x for x in todo if x[1]["spec"].get("colab") and x[1]["lost"] < 2]
+        placed = set()
+        for r, j in colab:
+            n = self.node_for(j)
+            if n:
+                placed.add(j["name"] + str(r["id"]))
+                self.launch(r, j, n, next(iter(self.flow.machine_conf(n)["slots"])))
+        rooms = self.rooms()
+        rest = [x for x in todo if x[1]["name"] + str(x[0]["id"]) not in placed]
+        # Of one kind, those that can only run here first.
+        for r, j in sorted(rest, key=lambda x: (self.order(*x)[0], bool(x[1]["spec"].get("colab")), self.order(*x))):
+            spec, fits = j["spec"], []
+            for m, room in rooms.items():
+                if room["n"] < 1 or spec.get("on") and m not in spec["on"]:
+                    continue
+                for s, c in room["slots"].items():
+                    if c.get("threads", 0) >= spec["threads"] and gib(c.get("mem")) >= spec["mem"] and (not spec.get("gpu") or c.get("gpu")):
+                        warm = self.state["last_slot"].get(f"{m}/{s}/{j['project']}") or 0
+                        fits.append((m in j["avoid"], -warm, gib(c.get("mem")), m, s))
+            if fits:
+                m, s = min(fits)[3:]
+                rooms[m]["n"] -= 1
+                rooms[m]["slots"].pop(s)
+                self.launch(r, j, m, s)
+            else:
+                j["why"] = "waits for a free slot"
+
+    def node_for(self, j):
+        """A Colab node of ours that is idle, else one to start; None when there is none to have."""
+        c, nodes = self.conf.get("colab") or {}, self.state["nodes"]
+        if self.active is None or not c.get("nodes") or not self.rich():
+            return None
+        names = [n for n in c["nodes"] if n not in j["avoid"] and self.state["cool"].get(n, 0) <= self.clock() and
+                 any(gib(s.get("mem")) >= j["spec"]["mem"] for s in self.flow.machine_conf(n)["slots"].values())]
+        used = {k["place"][0] for _, k in self.jobs("starting", "running")}
+        idle = [n for n in names if n in nodes and n in self.active and n not in used and "node:" + n not in self.busy
+                and not any(not x.get("reason") for x in self.seen.get(n, []))]
+        if idle:
+            return idle[0]
+        # A session with one of these names that we did not start is somebody's.
+        return next((n for n in names if n not in nodes and n not in self.active and n not in used and "node:" + n not in self.busy), None)
+
+    def rich(self):
+        c = self.conf["colab"]
+        b = self.state.get("balance") or {"at": 0}
+        if self.clock() - b["at"] > 600:
+            b = {"at": int(self.clock()), "units": None}
+            with self.guarded("colab balance"):
+                b["units"] = self.pool.balance()
+            self.state["balance"] = b
+        return b["units"] is not None and b["units"] >= c.get("min_balance", 0)
+
+    def launch(self, r, j, machine, slot):
+        j["tries"].append({"at": int(self.clock()), "place": machine, "slot": slot})
+        j.update(state="starting", place=[machine, slot], id=None, started=int(self.clock()), why=None, unread=0,
+                 tag=f"ci@{r['id']}/{j['name']}/{len(j['tries'])}")
+        fresh = self.is_colab(machine) and machine not in self.state["nodes"]
+        if fresh:
+            self.state["nodes"][machine] = {"since": int(self.clock()), "used": int(self.clock())}
+        self.state["last_slot"][f"{machine}/{slot}/{j['project']}"] = int(self.clock())
+        self.save()                       # before anything starts: after a crash the tag finds the container
+        log.info("%s: %s %s on %s/%s", j["tag"], j["project"], j["sha"][:9], machine, slot)
+        job = json.loads(json.dumps(j))
+        given = {v[len("CURRYGPU_DEV_"):].lower().replace("_", "-") for v in job.get("inputs") or {}}
+
+        def work():
+            if fresh:
+                self.pool.new(machine)
+            for sha in (job.get("inputs") or {}).values():      # made elsewhere: through here
+                a = next((a for a in list(self.state["artifacts"].values()) if a["sha"] == sha), None)
+                if a and a["machine"] != machine and not os.path.exists(self.carrier.path(sha)):
+                    self.carrier.take(a["machine"], sha)
+            bundles = self.carrier.give(machine, job, given, list((job.get("inputs") or {}).values()))
+            return self.pool.run(job, machine, slot, script(job, bundles, job.get("inputs") or {}))
+
+        def then(res, err):
+            if j["state"] != "starting":
+                return
+            if err:
+                self.trouble(f"start on {machine}", err)
+                for k in [k for k, a in self.state["artifacts"].items() if a["sha"] in (j.get("inputs") or {}).values()]:
+                    if re.search(r"No such file|lost file|Errno 2|Too many levels", err):       # a result is gone: made again
+                        sha = self.state["artifacts"].pop(k)["sha"]
+                        for x in r["jobs"]:
+                            if x.get("art") == sha and x["state"] in ("passed", "failed"):
+                                x.update(state="waiting", art=None, todo=list(x["stages"]), queued=int(self.clock()))
+                return                    # still "starting": the next poll finds the container by its tag or puts the job back
+            self.trouble(f"start on {machine}")
+            j.update(state="running", id=res, started=int(self.clock()))
+        self.later(self.key(j), work, then)
+
+    # -------- Colab nodes, runs, the page
+
+    def nodes(self):
+        """Nodes without work for a while go back."""
+        used = {j["place"][0] for _, j in self.jobs("starting", "running")}
+        for n, v in list(self.state["nodes"].items()):
+            if n in used or "node:" + n in self.busy or self.active is None or n not in self.active:
+                continue
+            if any(not x.get("reason") for x in self.seen.get(n, [])):
+                continue
+            if self.clock() - v["used"] >= (self.conf.get("colab") or {}).get("idle", 900):
+                self.release(n)
+
+    def release(self, n):
+        log.info("Colab node %s goes back", n)
+
+        def then(_, err):
+            self.trouble(f"release of {n}", err)
+            if not err:
+                self.state["nodes"].pop(n, None)
+        self.later("node:" + n, lambda: self.pool.stop(n), then)
+
+    def stage_states(self, r):
+        """{stage: one state over the jobs that ran it (a shard each), with its time and last lines}."""
+        rank = ["failed", "error", "cancelled", "blocked", "running", "starting", "waiting", "superseded", "flaky", "skipped", "passed"]
+        out = {}
+        for j in r["jobs"]:
+            for s in j["stages"]:
+                v = j["res"].get(s) or {}
+                st = v.get("state")
+                if j["state"] in ACTIVE and s in j["todo"] and v.get("try") != (len(j["tries"]) if j["state"] == "running" else -1):
+                    st = j["state"]
+                elif not st:
+                    st = j["state"] if j["state"] != "passed" else "blocked"
+                x = {"state": st, "secs": v.get("secs") or 0, "where": v.get("where") or (j.get("place") or [""])[0], "job": j["name"]}
+                if st == "running" and j["state"] == "running":
+                    x["since"] = j["started"]
+                first = v.get("first")
+                if st == "failed":
+                    x.update(tail=v.get("tail"), note=v.get("note"))
+                elif first:
+                    x.update(tail=first["tail"], note="first try: " + first["note"])
+                else:
+                    x["note"] = v.get("note") or j.get("why") or j.get("note")
+                name = s if r["kind"] != "combined" and r["repo"] else j["name"] if len(j["stages"]) == 1 else f"{j['name']}: {s}"
+                old = out.get(name)
+                if old:
+                    worse, other = (x, old) if rank.index(st) < rank.index(old["state"]) else (old, x)
+                    x = {**worse, "secs": max(worse["secs"], other["secs"])}
+                out[name] = x
+        return out
+
+    def page(self):
+        runs = []
+        for r in reversed(self.state["runs"]):
+            runs.append({k: r.get(k) for k in ("id", "kind", "repo", "branch", "sha", "subject", "committed", "at", "heads", "off", "error")}
+                        | {"stages": self.stage_states(r), "end": r.get("end")})
+        c = self.conf.get("colab") or {}
+        return {"at": int(self.clock()), "runs": runs, "waiting": sum(1 for _ in self.jobs("waiting")), "running": sum(1 for _ in self.jobs("starting", "running")),
+                "colab": {"nodes": sorted(self.state["nodes"]), "units": (self.state.get("balance") or {}).get("units"), "least": c.get("min_balance")},
+                "errors": self.state["errors"]}
+
+    def finish_runs(self):
+        for r in self.state["runs"]:
+            if not r.get("end") and not any(j["state"] in ACTIVE for j in r["jobs"]):
+                r["end"] = int(self.clock())
+                bad = sorted(s for s, v in self.stage_states(r).items() if v["state"] in BAD)
+                log.info("run %d (%s %s): %s in %s", r["id"], r["kind"], r["repo"], "failed: " + ", ".join(bad) if bad else "done", span(r["end"] - r["at"]))
+        keep, count = [], collections.Counter()
+        for r in reversed(self.state["runs"]):
+            k = (r["kind"], r["repo"], r["branch"])
+            count[k] += 1
+            if not r.get("end") or count[k] <= self.conf.get("keep_runs", 15):
+                keep.append(r)
+        self.state["runs"] = keep[::-1]
+        old = self.clock() - 14 * 86400
+        self.state["artifacts"] = {k: a for k, a in self.state["artifacts"].items() if a["at"] > old}
+        self.state["cool"] = {k: t for k, t in self.state["cool"].items() if t > self.clock()}
+
+    def publish(self):
+        if not self.conf.get("page", True):
+            return
+        d = self.page()
+        body = json.dumps({**d, "at": 0}, ensure_ascii=False)
+        if body == self.sent[0] and self.clock() - self.sent[1] < 300 or "page" in self.busy:
+            return
+        text, dest = json.dumps(d, ensure_ascii=False), self.flow.CONF["page"]
+
+        def work():
+            r = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", dest,
+                     "mkdir -p curryflow && cat > curryflow/ci.json.tmp && mv curryflow/ci.json.tmp curryflow/ci.json"], timeout=60, input=text)
+            if r.returncode:
+                raise Error("the page's machine did not take it")
+
+        def then(_, err):
+            self.trouble("machines page", err)
+            if not err:
+                self.sent = (body, self.clock())
+        self.later("page", work, then)
+
+    def statuses(self):
+        """A commit status for every stage. Off until the configuration says github_status."""
+        if not self.conf.get("github_status") or "github" in self.busy:
+            return
+        words = {"passed": "success", "flaky": "success", "skipped": "success", "failed": "failure", "blocked": "failure",
+                 "error": "error", "cancelled": "error", "superseded": "error"}
+        posted, todo = self.state["posted"], []
+        for r in self.state["runs"]:
+            targets = [(r["repo"], r["sha"], "ci/")] if r["repo"] else [(p, s, f"ci/{r['kind']}/") for p, s in r["heads"].items()]
+            for repo, sha, prefix in targets:
+                for s, v in self.stage_states(r).items():
+                    state = words.get(v["state"], "pending")
+                    text = {"flaky": "flaky: passed on the second try", "superseded": "replaced by a newer commit",
+                            "skipped": "does not apply here"}.get(v["state"]) or (f"{v['state']} in {span(v['secs'])}" if state != "pending" else v["state"])
+                    k = f"{repo}/{sha}/{prefix}{s}"
+                    if posted.get(k) != [r["id"], state, text] and (posted.get(k) or [0])[0] <= r["id"]:
+                        todo.append((k, repo, sha, prefix + s, state, text, r["id"]))
+        live = {f"{p}/{s}/" for r in self.state["runs"] for p, s in ([(r["repo"], r["sha"])] if r["repo"] else r["heads"].items())}
+        self.state["posted"] = {k: v for k, v in posted.items() if any(k.startswith(x) for x in live)}
+        if not todo:
+            return
+
+        def work():
+            ok = []
+            for k, repo, sha, context, state, text, rid in todo[:40]:
+                m = re.search(r"[:/]([\w.-]+/[\w.-]+?)(?:\.git)?$", self.repos.projects[repo]["repo"])
+                r = run(["gh", "api", "-X", "POST", f"repos/{m.group(1)}/statuses/{sha}", "-f", f"state={state}", "-f", f"context={context}",
+                         "-f", f"description={text[:140]}", "--silent"], timeout=60)
+                if r.returncode:
+                    break
+                ok.append((k, [rid, state, text]))
+            return ok
+
+        def then(ok, err):
+            self.trouble("GitHub statuses", err or (None if ok else "gh api: refused"))
+            self.state["posted"].update(ok or [])
+        self.later("github", work, then)
+
+    def tick(self):
+        with self.guarded("round"):
+            self.look()
+        self.nightly()
+        self.poll()
+        self.place()
+        self.nodes()
+        self.finish_runs()
+        self.statuses()
+        self.publish()
+        self.save()
+
+    def drain(self, until):
+        """What the threads bring back, until the time comes."""
+        while True:
+            left = until - time.monotonic()
+            try:
+                self.done.get(timeout=max(0.01, left))()
+                self.save()
+            except queue.Empty:
+                if left <= 0:
+                    return
+
+
+# ---------------------------------------------------------------- plan: the same scheduler on a clock of its own
+
+class Dry(Pool):
+    """The pool as it is now; what is started on it only takes its expected time."""
+
+    def __init__(self, conf, flow, carrier, clock, empty=False):
+        super().__init__(conf, flow, carrier)
+        self.empty = empty
+        self.clock, self.now, self.jobs, self.up, self.units = clock, {}, {}, {}, None
+
+    def ls(self, machines):
+        fixed = [m for m in machines if m not in self.now and not self.flow.machine_conf(m).get("colab")]
+        if fixed:
+            real = super().ls(fixed)
+            self.now.update({m: [j for j in real[m] if not j.get("reason") and not self.empty] if m in real else None for m in fixed})
+        out = {}
+        for m in machines:
+            if self.now.get(m, []) is not None:
+                out[m] = self.now.get(m, []) + [self.row(j) for j in self.jobs.values() if j["machine"] == m]
+        return out
+
+    def row(self, j):
+        return j if self.clock() < j["end"] else {**j, "reason": "exit", "code": 0, "secs": j["end"] - j["start"]}
+
+    def run(self, job, machine, slot, script):
+        c, colab = self.flow.machine_conf(machine), self.flow.machine_conf(machine).get("colab")
+        slotc, rid = c["slots"][slot], f"dry-{len(self.jobs)}"
+        est = job["spec"].get("minutes") or 10
+        secs = {x: 60 * (est.get(x, 10) if isinstance(est, dict) else est / len(job["todo"])) * (self.conf.get("colab_factor", 4) if colab else 1)
+                for x in job["todo"]}
+        if job.get("shard"):         # the tests are divided, what comes before them is not
+            secs = {x: s / int(job["shard"].split("/")[1]) + 90 for x, s in secs.items()}
+        start = self.clock() + (20 if not colab else 150 if self.up.get(machine) == self.clock() else 30)   # a new node: 2 min and the files
+        self.jobs[rid] = {"id": rid, "machine": machine, "slot": slot, "who": job["tag"], "start": start, "end": start + sum(secs.values()),
+                          "threads": slotc.get("threads") or 8, "mem": slotc["mem"], "secs_of": secs, "makes": bool(job["spec"].get("artifact") or job["spec"].get("dep"))}
+        return rid
+
+    def log(self, machine, rid):
+        j, t, out = self.jobs[rid], self.jobs[rid]["start"], []
+        for s, n in j["secs_of"].items():
+            t += n
+            if t <= self.clock():
+                out.append(f"CI-STAGE {s} 0 {int(n)}")
+                if j["makes"] and len(out) == 1:
+                    out.append(f"CI-ARTIFACT {hashlib.sha256(rid.encode()).hexdigest()} 1")
+        return "\n".join(out)
+
+    def sessions(self):
+        if not hasattr(self, "others"):
+            self.others = super().sessions()
+        return self.others | set(self.up)
+
+    def balance(self):
+        self.units = self.units or super().balance()
+        return self.units
+
+    def new(self, node):
+        self.up[node] = self.clock()
+
+    def stop(self, node):
+        self.up.pop(node, None)
+
+
+class DryCarrier(Carrier):
+    def give(self, machine, job, given, artifacts):
+        return []
+
+    def take(self, machine, sha):
+        pass
+
+
+def cmd_plan(a, conf, flow, repos, state):
+    now = [time.time()]
+    begin = now[0]
+    clock = lambda: now[0]
+    conf = {**conf, "page": False, "github_status": False, "nightly": {}, "shards_known": a.shards}
+    if a.repo:
+        conf["repos"] = {k: v for k, v in conf["repos"].items() if k in a.repo}
+    carrier = DryCarrier(conf, flow, repos, state)
+    pool = Dry(conf, flow, carrier, clock, a.empty)
+    svc = Service(conf, flow, repos, carrier, pool, state, clock, inline=True)
+    svc.path = os.path.join(state, "plan.json")
+    svc.state.update(heads={}, runs=[], artifacts={}, nodes={}, cool={}, errors={}, combined_due=False)
+    for pair in a.since or []:
+        repo, _, rev = pair.partition("=")
+        base = SHA.fullmatch(rev) and rev or die("--since REPO=FULL-SHA")
+        repos.fetch(repo, base)
+        svc.state["passed"].setdefault(repo, {})["main"] = dict.fromkeys(repos.stages(repo, base), base)
+    svc.look()
+    svc.look = lambda: None
+    if a.nightly:
+        svc.state["runs"] = []
+        for name in conf["repos"]:
+            svc.on_commit(name, "main", svc.state["heads"][name]["main"], "nightly")
+        if conf.get("combined") and not a.repo:
+            svc.on_combined("nightly")
+    elif conf.get("combined") and svc.state.get("combined_due") and not a.repo:
+        svc.on_combined()
+    deadline = begin + 86400
+    while any(True for _ in svc.jobs(*ACTIVE)) and now[0] < deadline:
+        svc.tick()
+        now[0] += 60
+    with contextlib.suppress(OSError):
+        os.unlink(svc.path)
+    for m, jobs in pool.now.items():
+        print(f"{m}: " + ("does not answer" if jobs is None else ", ".join(f"{j['slot']} taken by {j['project']}" for j in jobs) or "all free"))
+    print(f"Colab: {pool.units or '?'} units left; sessions that are not ours: {', '.join(sorted(getattr(pool, 'others', []))) or 'none'}")
+    for r in svc.state["runs"]:
+        ends = [j["end"] for j in r["jobs"] if j.get("end")]
+        what = f"{r['repo']} {r['branch']} {r['sha'][:9]}" if r["repo"] else "combined " + " ".join(f"{p}@{s[:9]}" for p, s in r["heads"].items())
+        open_ = [j for j in r["jobs"] if j["state"] in ACTIVE]
+        print(f"\n{r['kind']} {what}: " + (f"result after {span(max(ends) - begin)}" if ends and not open_ else r.get("error") or ("no result in a day" if open_ else "nothing to run")))
+        for j in r["jobs"]:
+            sp, t = j["spec"], j["tries"][-1] if j["tries"] else None
+            at = f"{t['place']}/{t['slot']} from {span(t['at'] - begin)} to {span(j.get('end', now[0]) - begin)}" if t else j["res"][j["stages"][0]].get("note", j["state"]) if j["res"] else j.get("why") or j["state"]
+            uses = f" with {','.join(sp['uses'].values())}" if sp.get("uses") else ""
+            print(f"  {j['name']:<14} {' '.join(j['stages']):<18} {sp['threads']:>3}T {sp['mem']:>3}G <={sp['hours']}h{' colab' if sp.get('colab') else '':<6}  {at}{uses}")
+            if a.needs:
+                given = {v[len("CURRYGPU_DEV_"):].lower().replace("_", "-") for v in sp.get("uses") or {}}
+                _, assets, commits = carrier.needs(j["project"], j["sha"], j["stages"], given, sp.get("dep"))
+                print("                 carried: " + (", ".join([x[3] for x in assets] + [f"{n}@{c[:9]}" for n, _, c in commits]) or "nothing"))
+        if r.get("off"):
+            print("  not run: " + "; ".join(f"{s} ({w})" for s, w in r["off"].items()))
+    return 0
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_serve(a, conf, flow, repos, state):
+    lock = open(os.path.join(state, "lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        die("another ci serves this state directory")
+    h = logging.handlers.RotatingFileHandler(os.path.join(state, "ci.log"), maxBytes=2 << 20, backupCount=3)
+    h.setFormatter(logging.Formatter("%(asctime)s %(levelname).1s %(message)s"))
+    log.addHandler(h)
+    carrier = Carrier(conf, flow, repos, state)
+    svc = Service(conf, flow, repos, carrier, Pool(conf, flow, carrier), state)
+    log.info("start, %d runs known", len(svc.state["runs"]))
+    n = 0
+    while True:
+        until = time.monotonic() + conf.get("every", 60)
+        try:
+            svc.tick()
+        except Exception:                    # one round, not the service: the state on disk is that of the last good one
+            log.exception("round")
+        if n % 60 == 0:
+            with contextlib.suppress(OSError):
+                carrier.trim()
+        n += 1
+        if a.cmd == "once":
+            while svc.busy:
+                svc.drain(time.monotonic() + 1)
+            svc.save()
+            return 0
+        svc.drain(until)
+
+
+def cmd_status(a, conf, flow, repos, state):
+    svc = Service(conf, flow, repos, None, None, state)
+    for r in svc.state["runs"][-a.n:]:
+        what = f"{r['repo']} {r['branch']} {r['sha'][:9]} {r.get('subject', '')}" if r["repo"] else " ".join(f"{p}@{s[:9]}" for p, s in r["heads"].items())
+        print(f"{r['id']} {r['kind']} {what}" + (f": {r['error']}" if r.get("error") else ""))
+        for s, v in svc.stage_states(r).items():
+            print(f"   {s:<22} {v['state']:<10} {span(v['secs']):>6} {v['where']:<8} {v.get('note') or ''}")
+            for line in (v.get("tail") or [])[-a.lines:] if v["state"] in ("failed", "flaky") else []:
+                print("      | " + line)
+    for what, e in svc.state["errors"].items():
+        print(f"trouble: {what}: {e['text']}")
+    return 0
+
+
+def cmd_release(a, conf, flow, repos, state):
+    lock = open(os.path.join(state, "lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        die("ci serves: it gives nodes back itself (stop it first: ci agent remove)")
+    svc = Service(conf, flow, repos, None, Pool(conf, flow, None), state, inline=True)
+    used = {j["place"][0] for _, j in svc.jobs("starting", "running")}
+    for n in list(svc.state["nodes"]):
+        if n in used:
+            print(f"{n} runs a job, kept")
+        elif n in svc.pool.sessions():
+            svc.release(n)
+            print(f"{n} " + ("released" if n not in svc.state["nodes"] else "not released"))
+    svc.save()
+    return 0
+
+
+LABEL = "com.curryflow.ci"
+
+
+def cmd_agent(a, conf, flow, repos, state):
+    """Of the user, not of the system: the keychain with the Colab login and the SSH agent are the user's."""
+    import plistlib
+    path, me = os.path.expanduser(f"~/Library/LaunchAgents/{LABEL}.plist"), f"gui/{os.getuid()}"
+    if a.what == "install":
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            plistlib.dump({"Label": LABEL, "ProgramArguments": [sys.executable, os.path.join(ROOT, "ci"), "serve"], "WorkingDirectory": ROOT,
+                           "EnvironmentVariables": {"PATH": os.path.expanduser("~/.local/bin") + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"},
+                           "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 60, "ProcessType": "Background",
+                           "StandardOutPath": "/dev/null", "StandardErrorPath": "/dev/null"}, f)
+        subprocess.run(["launchctl", "bootout", f"{me}/{LABEL}"], capture_output=True)
+        r = subprocess.run(["launchctl", "bootstrap", me, path])
+        print(f"{LABEL}: " + ("installed" if r.returncode == 0 else "launchctl bootstrap failed"))
+        return r.returncode
+    if a.what == "remove":
+        subprocess.run(["launchctl", "bootout", f"{me}/{LABEL}"], capture_output=True)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+        print(f"{LABEL}: removed; jobs that run go on, ci release gives idle Colab nodes back")
+        return 0
+    r = subprocess.run(["launchctl", "print", f"{me}/{LABEL}"], capture_output=True, text=True)
+    m = re.search(r"^\s*state = (.*)$", r.stdout, re.M)
+    print(f"{LABEL}: {m.group(1) if m else 'not loaded'}")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="ci", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", default=os.path.join(ROOT, "ci.json"))
+    ap.add_argument("--state", help="the state directory, in place of the configuration's")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("serve", "once", "release"):
+        sub.add_parser(name)
+    p = sub.add_parser("plan")
+    p.add_argument("repo", nargs="*")
+    p.add_argument("--nightly", action="store_true", help="the nightly run")
+    p.add_argument("--empty", action="store_true", help="as if no other job ran on the machines")
+    p.add_argument("--shards", action="store_true", help="as if every ci/stage.sh knew CI_SHARD")
+    p.add_argument("--needs", action="store_true", help="also what is carried to the machine for each job")
+    p.add_argument("--since", action="append", metavar="REPO=SHA", help="as if every stage had passed on that commit")
+    s = sub.add_parser("status")
+    s.add_argument("-n", type=int, default=12)
+    s.add_argument("--lines", type=int, default=10)
+    sub.add_parser("agent").add_argument("what", choices=["install", "remove", "status"])
+    a = ap.parse_args()
+    if not os.path.exists(a.config):
+        die(f"no configuration {a.config}")
+    conf = json.load(open(a.config))
+    flow = load_flow()
+    state = os.path.expanduser(a.state or conf.get("state") or "~/.local/state/curryflow-ci")
+    os.makedirs(state, mode=0o700, exist_ok=True)
+    unknown = [r for r in conf["repos"] if r not in flow.CONF["projects"]] + \
+        [m for m in [p["machine"] for p in conf["places"]] + (conf.get("colab") or {}).get("nodes", []) if m not in flow.CONF["machines"]]
+    if unknown:
+        die(f"machines.json has no {', '.join(unknown)}")
+    logging.basicConfig(level=logging.WARNING if a.cmd in ("plan", "status") else logging.INFO, format="ci: %(message)s")
+    repos = Repos(conf, flow.CONF["projects"], state)
+    return {"serve": cmd_serve, "once": cmd_serve, "plan": cmd_plan, "status": cmd_status, "release": cmd_release,
+            "agent": cmd_agent}[a.cmd](a, conf, flow, repos, state)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

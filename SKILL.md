@@ -80,6 +80,25 @@ curryPlan 机                收心跳、出"机器"页，每分钟自动同步�
 - **只动自己起的进程。** 结束进程只按自己记下的 PID，不用 `pkill -f` / `pgrep -f` 盲杀。
 - token、密码、机器 IP 不打印、不写日志、不进仓库。
 
+## 持续集成（`ci`）
+
+`templates/pool/ci` 每分钟看配置里各仓库分支的新提交，按提交自己的 `ci/accept --list/--plan` 拆成作业，经 `flow run --isolated --no-wait`
+放到配置准许的槽位；再把几个仓库的 main 互相用候选跑一遍（`combined`），夜里跑全部阶段。配置是 machines 仓库里的 `ci.json`，
+在 `machines.json` 登记为发起机的那台 Mac 上运行。
+
+```sh
+ci plan [--empty] [--needs]     # 现在的提交会跑什么、放在哪、多久出结果；什么也不启动
+ci agent install                # 装成当前用户的 launchd 任务；remove、status 同理
+ci status                       # 最近的提交和各阶段；同样的内容在"机器"页的"持续集成"一节
+ci release                      # 停掉它自己开的、没有作业的 Colab 节点（先停掉服务）
+```
+
+- 每台机器留 `keep_free` 个槽位给手工作业；带 `owner` 或备注以"专供"开头的槽位、别人开的 Colab 会话不碰。
+- 第一次失败自动重跑一次，过了记作"时好时坏"并保留第一次的日志；机器或 Colab 节点丢了不算失败，换地方重跑。
+- `--isolated`：容器里没有 SSH 钥匙和 GitHub token，工作树（`<槽位目录>-ci`）和依赖缓存（`<deps_cache>-ci`）与手工作业分开。
+  私有依赖由发起机按 `ci.json` 的 `carry` 清单取来、核对哈希后放进那份缓存，Colab 也走这条路。
+- 阶段要能切片（`shards`），`ci/stage.sh` 得认环境变量 `CI_SHARD=i/n`：`ctest ... ${CI_SHARD:+-I ${CI_SHARD%/*},,${CI_SHARD#*/}}`。
+
 ## 机器池（纯 Docker 授权池调度，无远端 executor）
 
 整机只做 Docker 容器级资源隔离与调度，执行归各软件自身管理；远端机器不需要部署 `executor` 脚本，宿主机 `dockerd` 本身就是唯一执行底座。flow 在 `~/curryflow/machines` 里运行：

@@ -42,6 +42,7 @@ run_syntax() {
     tools/publish-docs
     templates/project/publish-docs
     templates/pool/flow
+    templates/pool/ci
     templates/pool/beat
     templates/pool/status
     site/chat/node.py
