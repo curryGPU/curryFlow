@@ -51,7 +51,7 @@ SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAli
        "-o", "ServerAliveCountMax=4"]
 
 REMOTE_PY = r'''
-import base64, calendar, collections, ctypes, fcntl, glob, json, os, pwd, re, shlex, shutil, signal, struct, subprocess, sys, time
+import base64, calendar, collections, concurrent.futures, ctypes, fcntl, glob, json, os, pwd, re, shlex, shutil, signal, struct, subprocess, sys, time
 
 os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", "")
 NATIVE = (REQ.get("mconf") or {}).get("runtime") == "native"
@@ -910,11 +910,16 @@ def op_log():
 def op_ls():
     machine = REQ["machine"]
     ctrs = inspect_all_cf(include_exited=True)
-    jobs = []
-    for c in ctrs:
-        d = summarize_container(c, tail_n=5)
+    # 每个容器的最后几行要问一次 docker：结束了的有几百个，只问在跑的和最近结束的 60 个。
+    ended = sorted((c for c in ctrs if not (c.get("State") or {}).get("Running")), key=lambda c: c.get("Created") or "", reverse=True)
+    old = {c["Id"] for c in ended[60:]}
+    def one(c):
+        d = summarize_container(c, tail_n=0 if c["Id"] in old else 5)
         d.pop("tail", None)
-        jobs.append(d)
+        d["cmd"] = d["cmd"][:400]       # 整个脚本常有几十 KB，几百个作业就是十几 MB
+        return d
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        jobs = list(pool.map(one, ctrs))
     jobs.sort(key=lambda x: x.get("id") or "", reverse=True)
     print(json.dumps({"machine": machine, "jobs": jobs, "alerts": read_alerts(machine)}, ensure_ascii=False))
 
