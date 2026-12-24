@@ -193,12 +193,13 @@ prefix toolkit main --machine <mac>       # macOS arm64 的前缀（键里有 da
 | 要发布或测 macOS 版 | 在这里编、在这里测 |
 | 跑不了 | NVIDIA 的 nvcc（没有 macOS 版）、NCCL、`deps.json` 里 `"on": "linux"` 的一切、Linux 的构建和发布件、`--image`、`--gpu`、`--platform`、`--isolated` |
 | 核 | macOS 不能钉核：线程数只记账，作业自己按 `$CF_THREADS` 开。flow 按它设好 `CARGO_BUILD_JOBS`、`RAYON_NUM_THREADS`、`OMP_NUM_THREADS`、`CURRYGPU_FUNCTIONAL_THREADS`；`make`、`ctest` 缺省一次一个，`ci/accept` 的阶段会给 `-j $CF_THREADS`；toolkit 的 `ptxas` 不认任何变量，每个进程最多开 8 个线程，会超出。优先级调低（`taskpolicy -c utility`、`nice 10`），坐在机器前的人优先 |
-| 内存 | 每半秒看一次作业全部进程，超过上限就结束，退出码 137；内存涨得极快时会先超出一点 |
+| 内存 | 每秒看一次认得的进程，每 5 秒认一次新进程（机器内存快用完时立刻认），超过上限就结束，退出码 137；内存涨得极快时会先超出一些 |
 | 结束 | 作业起的进程一起结束，自己另开会话的也算（ctest 的每个测试都是）；只有另开会话、又立刻脱离父进程的系统自带命令认不出来 |
 | 环境 | `machines.json` 的 `env`、`CF_*`、真实的 `HOME`；不给 GitHub token，要 token 才能下的依赖（`gh:` 来源）从已有的机器拷进 `~/deps/cache`，文件名就是 sha256。没有隔离：作业能读这个用户的文件，外人的代码不要放上来 |
 | 编译器 | 项目用 `tools/provision` 自带钉住版本的 Rust；机器上要有 Xcode 的 clang、Homebrew 的 cmake 和 python3 |
 | 记录 | `~/curryflow/exec/<机器>/jobs/<作业号>/`：`meta.json`、`log`（最多 256 MiB）、`now.json`（现在用多少）、`exit.json`；留 7 天 |
 
+`pool.job_threads` 是一个作业最多要几个线程；机器标了 `"closed": "原因"` 时 `flow run` 一律拒绝，并给出原因。
 给人用的 Mac 只登记一部分：`pool` 写最多给作业的线程和内存，`default_threads`、`default_mem` 写一半，不带参数时两个作业能同时跑。
 
 machines 仓库（GitHub `curryflow-machines`，每台机器 clone 到 `~/curryflow/machines`）：
