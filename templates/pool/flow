@@ -64,7 +64,7 @@ def shared():
 
 
 REMOTE_PY = r'''
-import base64, calendar, collections, concurrent.futures, ctypes, fcntl, glob, gzip, json, os, pwd, re, resource, shlex, shutil, signal, struct, subprocess, sys, threading, time
+import base64, calendar, collections, concurrent.futures, ctypes, fcntl, glob, gzip, json, os, pwd, re, resource, select, shlex, shutil, signal, struct, subprocess, sys, threading, time
 
 os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", "")
 NATIVE = (REQ.get("mconf") or {}).get("runtime") == "native"
@@ -650,6 +650,9 @@ def op_start():
     default_threads = scfg.get("threads") or pool.get("default_threads") or max(1, len(pool_cpus) // max(1, len(slots_cfg) or 1))
     req_threads = REQ.get("threads") or (len(cpu_list(req_cpus_spec)) if req_cpus_spec else int(default_threads))
 
+    if pool.get("job_threads") and req_threads > pool["job_threads"]:
+        die(f"这台机器一个作业最多 {pool['job_threads']} 线程（要了 {req_threads}）", 99)
+
     default_mem_str = scfg.get("mem") or pool.get("default_mem") or fmt_gib(max(1 << 30, pool_mem * req_threads // len(pool_cpus)))
     req_mem = mem_bytes(REQ.get("mem") or default_mem_str)
     if req_mem <= 0:
@@ -1131,7 +1134,7 @@ class Processes:
     parent and carries the job's id in its environment. A pid counts with its start time, so that one used again is no one's."""
     def __init__(self, first, rid):
         self.lib, self.libc = ctypes.CDLL("/usr/lib/libproc.dylib"), ctypes.CDLL(None)
-        self.mark, self.others = f"CF_JOB={rid}".encode(), set()
+        self.first, self.mark, self.others = first, f"CF_JOB={rid}".encode(), set()
         a, tick = self.about(first), (ctypes.c_uint32 * 2)()
         self.mine = {first: a[2]} if a else {}
         self.libc.mach_timebase_info(tick)
@@ -1164,7 +1167,7 @@ class Processes:
                 else:
                     self.others.add((p, start))
         while True:
-            groups = {now[p][1] for p in self.mine}
+            groups = {self.first, *(now[p][1] for p in self.mine)}       # the first one's group also when it has ended
             new = {p: a[2] for p, a in now.items() if p not in self.mine and (a[0] in self.mine or a[1] in groups)}
             if not new:
                 return list(self.mine)
@@ -1181,18 +1184,35 @@ class Processes:
         return mem, cpu
 
     def end(self, first=signal.SIGTERM, grace=10):
-        t0 = time.time()
-        while self.look() and time.time() - t0 < grace + 10:
-            for p in self.mine:
-                try:
-                    os.kill(p, first if time.time() - t0 < grace else signal.SIGKILL)
-                except OSError:
-                    pass
-            if first == signal.SIGTERM:
-                first = 0           # once; then wait
-            time.sleep(0.2)
+        """Ends them four at a time, the oldest first: what is gone starts no others."""
+        t0, sig = time.time(), first
+        while time.time() - t0 < grace + 20:
+            left = sorted(self.look(), key=self.mine.get)
+            if not left:
+                return
+            for i in range(0, len(left) if sig else 0, 4):
+                for p in left[i:i + 4]:
+                    a = self.about(p)
+                    if a and a[2] == self.mine[p]:
+                        try:
+                            os.kill(p, sig)
+                        except OSError:
+                            pass
+                time.sleep(0.2)
+            if not sig:
+                time.sleep(1)
+            sig = signal.SIGKILL if first == signal.SIGKILL or time.time() - t0 >= grace else 0
+
+def short_of_memory():
+    """Whether the machine has less than a fifth of its memory free (macOS's own figure)."""
+    level, size = ctypes.c_int(100), ctypes.c_size_t(4)
+    ctypes.CDLL(None).sysctlbyname(b"kern.memorystatus_level", ctypes.byref(level), ctypes.byref(size), None, ctypes.c_size_t(0))
+    return level.value < 20
 
 def supervise(jdir, meta, tree, env):
+    """Runs the job and watches it with few calls: its exit comes from kqueue, the memory of the processes known is asked once a
+    second, and the machine's list of processes read every five, or at once when memory gets short. (A kernel panic of a Mac on
+    2026-12-24, in the page tables while many short-lived processes ran, is why it is gentle, here and in end.)"""
     log_path, limit, t0 = os.path.join(jdir, "log"), meta["mem_bytes"], time.time()
     hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
     resource.setrlimit(resource.RLIMIT_NOFILE, (65536 if hard == resource.RLIM_INFINITY else min(hard, 65536), hard))   # macOS: 256
@@ -1201,18 +1221,26 @@ def supervise(jdir, meta, tree, env):
         p = subprocess.Popen(["/usr/sbin/taskpolicy", "-c", "utility", "/usr/bin/nice", "-n", "10", "/bin/bash", "-c", meta["cmd"]],
                              cwd=tree, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     jdump(os.path.join(jdir, "meta.json"), {**meta, "pgid": p.pid}, mode=0o600)
-    job, told, before, peak = Processes(p.pid, meta["id"]), time.time(), {}, 0
+    job, told, before, peak, n, kq = Processes(p.pid, meta["id"]), time.time(), {}, 0, 1, select.kqueue()
+    try:
+        kq.control([select.kevent(p.pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT, select.KQ_NOTE_EXIT)], 0)
+    except OSError:
+        pass                                # it has ended already: poll tells
     while True:
-        time.sleep(0.5)
-        code, now, n = p.poll(), time.time(), len(job.look())
+        if p.poll() is None:
+            kq.control(None, 1, 1.0)        # until it exits, at most a second
+        code, now = p.poll(), time.time()
+        look = now - told >= 5
+        if look or short_of_memory():
+            n = len(job.look())
         mem, cpu = job.use()
         peak = max(peak, mem)
-        if now - told >= 5:                 # for the heartbeat
+        if look:                            # for the heartbeat
             busy = sum(max(0, c - before.get(q, 0)) for q, c in cpu.items()) / (now - told)
             jdump(os.path.join(jdir, "now.json"), {"mem": mem, "procs": n, "busy": round(busy, 1)})
             told, before = now, cpu
-        if os.stat(log_path).st_size > LOG_MAX:
-            os.truncate(log_path, 0)        # as Docker's log of one file
+            if os.stat(log_path).st_size > LOG_MAX:
+                os.truncate(log_path, 0)    # as Docker's log of one file
         if code is not None:
             end = {"code": code if code >= 0 else 128 - code, "reason": "exit"}
         elif os.path.exists(os.path.join(jdir, "cancel")):
