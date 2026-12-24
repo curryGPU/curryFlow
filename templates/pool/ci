@@ -6,6 +6,7 @@ usage: ci serve            every minute: look at the mains, start what is due, c
        ci run JOB...       run these again though nothing has changed
        ci log JOB [-n N]   the log of a job's last run
        ci train [N]        the merge train (train.py): what it does, and its events from number N on
+       ci restack [B...]   end the train that runs; the next one has exactly the branches B (without "train/"), or all that wait
 
 ci.json, beside machines.json, names the jobs: the repositories a job tests, its script (ci-jobs/), where it may run, and
 whether it is long. A job is due when one of its repositories (of those in "after", if it has that) has another commit than
@@ -100,7 +101,7 @@ def job_script(name, phase, commits, job):
     script, *args = job.get("script", "").split() or [None]
     return "\n".join([
         "set -- " + " ".join(args), f"# ci {name}: {phase}", *(f"export {r.upper()}_COMMIT={sha}" for r, sha in commits.items()),
-        f"PHASE={phase} JOB={name} OF_CI={'yes' if name in json.load(open(os.path.join(ROOT, 'ci.json')))['jobs'] else 'no'} REPOS='{' '.join(commits)}'", open(os.path.join(jobs, "lib.sh")).read(),
+        f"PHASE={phase} JOB={name} OF_CI={'yes' if name in json.load(open(os.path.join(ROOT, 'ci.json')))['jobs'] else 'no'} REPOS='{' '.join(commits)}'", open(os.path.join(jobs, "lib.sh")).read().replace("@SEAL@", open(seal).read() if os.path.exists(seal := os.path.join(jobs, "seal.sh")) else ""),
         *(f"cat > \"$OUT_DIR/{f}\" <<'END-OF-{f}'\n{open(os.path.join(jobs, f)).read()}\nEND-OF-{f}" for f in sorted(os.listdir(jobs)) if f.endswith((".py", ".json"))),
         open(os.path.join(jobs, script)).read() if script else job["cmd"]])
 
@@ -169,6 +170,17 @@ class CI:
                 if held:
                     self.trouble(f"start of {name}", None)
 
+    def altered(self, machine, text):
+        """A shared build that is no longer as it was built: the job has built it anew; here it is said who was at it."""
+        for name, path, at in sorted(set(re.findall(r"^ALTERED (\S+) (\S+) (\S+)$", text, re.M)))[:5]:
+            asks = os.path.join(ROOT, "prefix")
+            who = run([sys.executable, asks, "--who", name, "--machine", machine, "--at", at], 60)[1].strip() if os.path.exists(asks) else ""
+            if any(x["text"].startswith(f"{machine}: {name}/{path} was changed at {at} ") for x in self.state.get("altered", [])):
+                continue
+            said = f"{machine}: {name}/{path} was changed at {at} after it was built; at that time ran: {who or 'nobody known'}"
+            log.info("%s", said)
+            self.state["altered"] = [*self.state.get("altered", []), {"at": int(time.time()), "text": said}][-20:]
+
     def commits(self, name):
         """What the job would test now: the heads; for one with "of" the commits of that job's last green run."""
         job = self.jobs[name]
@@ -233,6 +245,7 @@ class CI:
                     self.back(name, "fetch: " + (j.get("last") or f"exit {j['code']}"))
             elif s["phase"] == "run":
                 code, out, err = flow("log", f"{s['place'][0]}:{s['id']}", "-n", "4000")
+                self.altered(s["place"][0], out)
                 if code:
                     continue
                 parts, rest = parse(out)
@@ -288,6 +301,8 @@ class CI:
         m, slot = where.split("/")
         conf, running = self.pool["machines"][m], [j for j in self.seen.get(m, []) if not j.get("reason")]
         slots, c = conf["slots"], conf["slots"][slot]
+        if self.state["jobs"][name].get("refused", {}).get(where, 0) > time.time():        # it said no a moment ago: another place first
+            return None
         if m not in self.seen or any(j["slot"] == slot for j in running) or \
                 any(s.get("phase") and s["place"][:2] == [m, slot] for s in self.state["jobs"].values()):
             return None
@@ -337,17 +352,18 @@ class CI:
         self.save()                 # before anything starts: after a crash the tag finds the container
         m, slot, threads, mem = place
         code, out, err = flow("run", "--machine", m, "--slot", slot, "--threads", str(threads), "--mem", mem, "--project", job["repos"][0],
-                              "--commit", commits[job["repos"][0]], "--timeout", str(int(3600 * job.get("hours", 2))), "--isolated",
+                              "--commit", commits[job["repos"][0]], "--timeout", str(int(3600 * job.get("hours", 2))), "--isolated", "--builds",
                               *(["--keys"] if phase == "fetch" else []), "--no-wait", "--", job_script(name, phase, commits, job),
                               timeout=900, CF_WHO=s["tag"])
         log.info("%s: %s on %s/%s: %s", name, phase, m, slot, out.strip() or clean(err))
-        full = code and "不足" in err           # no room there after all: the job waits and says so, nothing is broken
+        full = code and ("不足" in err or "已被" in err)       # no room there after all: the job waits and says so, nothing is broken
         self.trouble(f"start of {name}", err or "no answer" if code and not full else None)
         if code:
             # Somebody was quicker: the machine is full for this round, and it is no failure of the job. A container that did
             # start all the same is found by nobody and ends by itself.
             self.seen.pop(m, None)
-            s.update(phase=None, wait=int(time.time()) + 120, why=clean(err))
+            s.update(phase=None, wait=int(time.time()) + (0 if self.jobs[name].get("of") == "train" else 120), why=clean(err),
+                     refused={**{p: t for p, t in s.get("refused", {}).items() if t > time.time()}, f"{m}/{slot}": int(time.time()) + 300})
 
     # -------- what the page shows
 
@@ -487,7 +503,7 @@ def status(ci, only):
 
 def main():
     ap = argparse.ArgumentParser(prog="ci", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["serve", "status", "run", "log", "train"])
+    ap.add_argument("cmd", choices=["serve", "status", "run", "log", "train", "restack"])
     ap.add_argument("names", nargs="*")
     ap.add_argument("-n", type=int, default=200)
     a = ap.parse_args()
@@ -496,10 +512,15 @@ def main():
         return serve(ci)
     if a.cmd == "status":
         return status(ci, a.names)
+    if a.cmd == "restack":
+        with open(os.path.join(ci.dir, "restack.new"), "w") as f:
+            f.write(" ".join(a.names))
+        os.replace(os.path.join(ci.dir, "restack.new"), os.path.join(ci.dir, "restack"))
+        return print("the train is stacked anew in a minute")
     if a.cmd == "train":        # what the authors must hear, from event number NAME on
         t = ci.state["train"]
         run = t["run"]
-        print(f"train {run['n']}: {', '.join(s['branch'] for s in run['stack'])} as {run['tip'][:9]} for {span(time.time() - run['at'])}" if run else "no train")
+        print(f"train {run['n']}: {', '.join(s['branch'] for s in run['stack'])} as {train.short(run['tips'])} for {span(time.time() - run['at'])}" if run else "no train")
         for i, e in enumerate(t["events"]):
             if not a.names or i >= int(a.names[0]):
                 print(f"{i} {time.strftime('%H:%M', time.localtime(e['at']))} {e['what']} {e.get('author', '')}: {e['text']}")

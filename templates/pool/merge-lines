@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""merge-lines BASE OURS THEIRS: a merge driver of git for lists of single lines, used by train.py for lists of known errors.
+What either side has deleted is gone, what either side has added is there; the result is written to OURS."""
+import sys
+
+base, ours, theirs = ([*open(f, encoding="utf-8", errors="surrogateescape")] for f in sys.argv[1:4])
+whole = lambda lines: [x if x.endswith("\n") else x + "\n" for x in lines]
+base, ours, theirs = whole(base), whole(ours), whole(theirs)
+gone = (set(base) - set(ours)) | (set(base) - set(theirs))
+kept = [x for x in ours if x not in gone or not x.strip() or x.startswith("#")]
+have = set(ours) | set(base)
+with open(sys.argv[2], "w", encoding="utf-8", errors="surrogateescape") as f:
+    f.writelines(kept + [x for x in theirs if x not in have])
