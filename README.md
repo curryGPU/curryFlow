@@ -30,6 +30,7 @@
 - **工作区洁净度门禁与分阶段验收（`ci/accept`）**：所有项目采用统一的阶段化验收脚本，每阶段执行前后自动审计工作区，强制要求全部构建与测试派生文件落入 `.build/`，任何目录外写入直接判失败；支持 `--plan <files>` 按改动风险自动筛选必跑阶段。
 - **同源工程文档与静态看板（`curryPlan`）**：仓库内 `docs/*.html` 经 `tools/publish-docs --check` 静态校验排版、元数据与断链后，支持同源发布至轻量静态看板站点（`site/`），支持页面级评审评论、讨论记录、Web Push 推送告警与只读源码问答桥接。
 - **开箱即用的多 Agent 协作技能规范（`SKILL.md`）**：内置面向 Coding Agent 的标准流程引导与协作约束（本地只读代码与单工作树修改，重活统一派往远端容器池），软链至技能目录即可直接驱动项目接入。
+- **Mac 直接跑作业（`"runtime": "native"`）**：Mac 上不装 Docker 和虚拟机。`flow` 用同一套命令、同一本核与内存的账，在槽位工作树里低优先级直接跑命令；看管进程不依赖 SSH，超时或内存超限时结束作业自己起的全部进程。只有 Linux 才有的东西（NVIDIA 的 nvcc、别的镜像、GPU、`--isolated`）在 Mac 上不可用。
 
 ---
 
@@ -63,10 +64,10 @@
 
 | 组件 | 路径 | 职责与核心特性 |
 | :--- | :--- | :--- |
-| **拓扑调度器** | [`templates/pool/flow`](templates/pool/flow) | 纯 Docker 远程作业调度（`run` / `wait` / `log` / `cancel` / `ls`）；支持 `--here` 同步本地修改、`--no-wait` 脱离 SSH 后台运行、`--slot` 命名槽位与动态 `--threads`/`--mem`/`--gpu` 混用 |
+| **拓扑调度器** | [`templates/pool/flow`](templates/pool/flow) | 远程作业调度，Linux 上每个作业一个 Docker 容器，Mac 上直接跑（`run` / `wait` / `log` / `cancel` / `ls`）；支持 `--here` 同步本地修改、`--no-wait` 脱离 SSH 后台运行、`--slot` 命名槽位与动态 `--threads`/`--mem`/`--gpu` 混用 |
 | **心跳与拓扑探测** | [`templates/pool/beat`](templates/pool/beat) | 每分钟采集机器负载、内存/Swap/磁盘告警与容器列表；`beat --probe` 探测 Socket/NUMA/L3/SMT 拓扑并生成配置 |
 | **看板状态汇总** | [`templates/pool/status`](templates/pool/status) | 汇总多机心跳 JSON，输出机器池监控页消费的 `status.json` |
-| **macOS 心跳代理** | [`templates/pool/mac-agents`](templates/pool/mac-agents) | 在 macOS 监控节点上安装、查看或卸载 `com.curryflow.beat` LaunchDaemon |
+| **macOS 心跳代理** | [`templates/pool/mac-agents`](templates/pool/mac-agents) | 在 Mac 上安装、查看或卸载 `com.curryflow.beat` LaunchDaemon |
 | **标准构建容器** | [`templates/pool/container/`](templates/pool/container/) | 统一 Ubuntu 24.04 构建/仿真镜像（`Dockerfile`、`make-image.sh`、`make-tools.sh`、`bootstrap-colab.sh`），支持离线固定工具链挂载至 `/opt/tools` |
 | **分阶段验收骨架** | [`templates/ci/accept`](templates/ci/accept) | 项目级 `ci/accept` 模板，内置阶段执行、工作区 `.build/` 越界审计与 `--plan` 风险分级筛选 |
 | **文档校验与发布** | [`templates/project/publish-docs`](templates/project/publish-docs) & [`bin/planpub`](bin/planpub) | 校验仓库 `docs/pages.json` 与 HTML 元数据/相对链接，支持同源同步与独立页面发布 |
@@ -97,7 +98,7 @@ cp ~/code/curryFlow/templates/pool/{flow,beat,status,mac-agents} ~/curryflow/mac
 chmod +x ~/curryflow/machines/{flow,beat,status,mac-agents}
 ```
 
-在目标节点构建统一容器镜像（以及可选的只读工具目录 `/opt/tools`）：
+在 Linux 目标节点构建统一容器镜像（以及可选的只读工具目录 `/opt/tools`）：
 
 ```bash
 cd ~/code/curryFlow/templates/pool/container
