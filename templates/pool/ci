@@ -8,7 +8,7 @@ usage: ci serve            every minute: look at the mains, start what is due, c
 
 ci.json, beside machines.json, names the jobs: the repositories a job tests, its script (ci-jobs/), where it may run, and
 whether it is long. A job is due when one of its repositories (of those in "after", if it has that) has another commit than
-at its last run. Quick jobs go first; long ones take what is free, those with the highest "first" before the others. Each runs twice in the slot: `fetch` with the SSH key and the GitHub token, which
+at its last run; one with "of" takes the commits of that job's last green run instead of the heads. Quick jobs go first; long ones take what is free, those with the highest "first" before the others. Each runs twice in the slot: `fetch` with the SSH key and the GitHub token, which
 checks the repositories out and fills the machine's dependency cache, then the test without them.
 
 The commits are the team's own mains: a fetch runs their tools/provision with the keys, and a job writes the cache that
@@ -145,7 +145,7 @@ class CI:
                     log.info("%s is at %s", repo, sha[:9])
                     self.state["heads"][repo] = sha
         for name, job in self.jobs.items():
-            s, commits = self.state["jobs"][name], {r: self.state["heads"].get(r) for r in job["repos"]}
+            s, commits = self.state["jobs"][name], self.commits(name)
             force = os.path.join(self.dir, f"run-{name}")
             if os.path.exists(force):
                 os.unlink(force)
@@ -154,10 +154,21 @@ class CI:
             due = None not in commits.values() and (s.get("force") or any(commits[r] != last.get(r) for r in job.get("after", commits)))
             s["due"] = (s.get("due") or int(time.time())) if due and not s.get("phase") else None
             if job.get("long") and not s.get("phase"):
-                held = self.conf.get("hold_long") and "held " + self.conf["hold_long"]
+                held = self.held(name) and "held " + self.held(name)
                 s["why"] = held or (None if (s.get("why") or "").startswith("held ") else s.get("why"))
                 if held:
                     self.trouble(f"start of {name}", None)
+
+    def commits(self, name):
+        """What the job would test now: the heads; for one with "of" the commits of that job's last green run."""
+        job = self.jobs[name]
+        green = (self.state["jobs"].get(job.get("of"), {}).get("green") or {}).get("commits")
+        have = self.state["heads"] if not job.get("of") else {**self.state["heads"], **green} if green else {}
+        return {r: have.get(r) for r in job["repos"]}
+
+    def held(self, name):
+        """Why a long job does not begin: "hold_long" of ci.json, but for those in "hold_except"."""
+        return self.jobs[name].get("long") and name not in self.conf.get("hold_except", []) and self.conf.get("hold_long") or None
 
     # -------- what runs
 
@@ -245,7 +256,7 @@ class CI:
     def fits(self, name, place):
         """[machine, slot, threads, mem] when the job can start at PLACE ("machine/slot[:threads:mem]") now. Of the slots that
         are nobody's, keep_free of the machine stay free for work by hand."""
-        if self.jobs[name].get("long") and self.conf.get("hold_long"):       # why: nothing long begins
+        if self.held(name):
             return None
         where, _, size = place.partition(":")
         m, slot = where.split("/")
@@ -291,7 +302,7 @@ class CI:
             spot = next(filter(None, (self.fits(name, p) for p in self.jobs[name]["on"])), None)
             if spot:
                 self.state["jobs"][name]["began"] = int(time.time())
-                self.start(name, "fetch", spot, {r: self.state["heads"][r] for r in self.jobs[name]["repos"]})
+                self.start(name, "fetch", spot, self.commits(name))
 
     def start(self, name, phase, place, commits):
         job, s = self.jobs[name], self.state["jobs"][name]
