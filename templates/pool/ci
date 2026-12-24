@@ -358,6 +358,8 @@ class CI:
         log.info("%s: %s on %s/%s: %s", name, phase, m, slot, out.strip() or clean(err))
         full = code and ("不足" in err or "已被" in err)       # no room there after all: the job waits and says so, nothing is broken
         self.trouble(f"start of {name}", err or "no answer" if code and not full else None)
+        if not code:                # now, not when it is first looked at: who ends the train a moment later has to find it
+            s["id"] = next(iter(re.findall(r"\d{6}-\d{6}-\w+", out)), None)
         if code:
             # Somebody was quicker: the machine is full for this round, and it is no failure of the job. A container that did
             # start all the same is found by nobody and ends by itself.

@@ -242,7 +242,9 @@ class Train:
         for j in jobs:
             s = self.ci.state["jobs"][j]
             if s.get("phase") and s.get("id"):
-                self.flow("cancel", f"{s['place'][0]}:{s['id']}")
+                code, _, err = self.flow("cancel", f"{s['place'][0]}:{s['id']}")
+                if code:
+                    log.warning("train: %s is not cancelled and holds its slot: %s", j, err)
             s.update(phase=None, due=None, now=None)
 
     def logs(self, red):
