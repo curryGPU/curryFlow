@@ -1615,6 +1615,8 @@ def cmd_run(a):
     m = machine_conf(a.machine)
     if not is_pool_machine(a.machine, m, include_inactive_colab=True):
         die(f"{a.machine} 不是可调度机器池节点（可选：{'、'.join(pool_machines(True))}）")
+    if m.get("closed"):
+        die(f"{a.machine} 现在不接作业：{m['closed']}")
     project = CONF.get("projects", {}).get(a.project) or die(
         f"machines.json 里没有项目 {a.project}（有 {'、'.join(CONF.get('projects', {}))}）")
     if m.get("caution"):        # 点名才用，自动挑机器的都不选它
