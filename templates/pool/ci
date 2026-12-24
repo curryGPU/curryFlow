@@ -465,6 +465,7 @@ def serve(ci):
     log.setLevel(logging.INFO)
     log.info("start")
     started = version()
+    ci.outdated = lambda: version() not in (None, started)
     while version() in (None, started):         # systemd starts the new one
         until = time.time() + ci.conf.get("every", 60)
         try:

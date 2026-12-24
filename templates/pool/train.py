@@ -199,7 +199,7 @@ class Train:
     def restack(self):
         """`ci restack [BRANCH...]`: ends the train that runs, and the next one has exactly these, or everything that waits."""
         path = os.path.join(self.ci.dir, "restack")
-        if not os.path.exists(path):
+        if not os.path.exists(path) or getattr(self.ci, "outdated", bool)():        # the new version does it, with the new rules
             return
         with open(path) as f:
             names = [b if b.startswith(self.conf["branches"]) else self.conf["branches"] + b for b in f.read().split()]
