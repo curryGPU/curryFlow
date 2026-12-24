@@ -51,7 +51,7 @@ SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAli
        "-o", "ServerAliveCountMax=4"]
 
 REMOTE_PY = r'''
-import base64, calendar, collections, concurrent.futures, ctypes, fcntl, glob, json, os, pwd, re, shlex, shutil, signal, struct, subprocess, sys, time
+import base64, calendar, collections, concurrent.futures, ctypes, fcntl, glob, json, os, pwd, re, resource, shlex, shutil, signal, struct, subprocess, sys, time
 
 os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", "")
 NATIVE = (REQ.get("mconf") or {}).get("runtime") == "native"
@@ -1041,6 +1041,8 @@ class Processes:
 
 def supervise(jdir, meta, tree, env):
     log_path, limit, t0 = os.path.join(jdir, "log"), meta["mem_bytes"], time.time()
+    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    resource.setrlimit(resource.RLIMIT_NOFILE, (65536 if hard == resource.RLIM_INFINITY else min(hard, 65536), hard))   # macOS: 256
     with open(log_path, "ab") as log:
         # Low priority: whoever sits at the machine goes first.
         p = subprocess.Popen(["/usr/sbin/taskpolicy", "-c", "utility", "/usr/bin/nice", "-n", "10", "/bin/bash", "-c", meta["cmd"]],
