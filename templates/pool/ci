@@ -46,12 +46,13 @@ def clean(text, n=300):
 
 
 def run(argv, timeout=120, **kw):
-    """(exit code, output, last line of the errors)."""
+    """(exit code, output, last line of the errors; of flow the one before it that says why a machine refused)."""
     try:
         r = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout, **kw)
     except subprocess.TimeoutExpired:
         return 255, "", f"no answer in {timeout} s"
-    return r.returncode, r.stdout, (r.stderr.strip().splitlines() or [""])[-1]
+    lines = r.stderr.strip().splitlines() or [""]
+    return r.returncode, r.stdout, next((x for x in reversed(lines) if re.match(r"flow\[[\w-]+\]: ", x)), lines[-1])
 
 
 def flow(*args, timeout=150, **env):
@@ -152,6 +153,11 @@ class CI:
             last = (s.get("last") or {}).get("commits") or {}
             due = None not in commits.values() and (s.get("force") or any(commits[r] != last.get(r) for r in job.get("after", commits)))
             s["due"] = (s.get("due") or int(time.time())) if due and not s.get("phase") else None
+            if job.get("long") and not s.get("phase"):
+                held = self.conf.get("hold_long") and "held " + self.conf["hold_long"]
+                s["why"] = held or (None if (s.get("why") or "").startswith("held ") else s.get("why"))
+                if held:
+                    self.trouble(f"start of {name}", None)
 
     # -------- what runs
 
@@ -294,7 +300,8 @@ class CI:
                               *(["--keys"] if phase == "fetch" else []), "--no-wait", "--", job_script(name, phase, commits, job),
                               timeout=900, CF_WHO=s["tag"])
         log.info("%s: %s on %s/%s: %s", name, phase, m, slot, out.strip() or clean(err))
-        self.trouble(f"start of {name}", err or "no answer" if code else None)
+        full = code and "不足" in err           # no room there after all: the job waits and says so, nothing is broken
+        self.trouble(f"start of {name}", err or "no answer" if code and not full else None)
         if code:
             # Somebody was quicker: the machine is full for this round, and it is no failure of the job. A container that did
             # start all the same is found by nobody and ends by itself.
