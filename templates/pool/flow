@@ -1850,14 +1850,38 @@ def cmd_dispatch(a):
         return 0
     say = lambda text: print(time.strftime("%m-%d %H:%M:%S"), text, flush=True)
     idle, away, version = time.time(), {}, os.stat(os.path.realpath(__file__)).st_mtime
-    while time.time() - idle < 60:
-        if os.stat(os.path.realpath(__file__)).st_mtime != version:      # a new flow goes on with it; the lock goes with the old one
+    starts, flying = concurrent.futures.ThreadPoolExecutor(12), {}       # {ticket: (machine, threads, memory)}: a slow start holds nobody up
+
+    def begin(t, n):
+        try:
+            job, why = place(t, n)
+        except (OSError, subprocess.SubprocessError) as e:
+            job, why = None, str(e)[:200]
+        gone = False
+        with queue_lock():
+            t = ticket(t["id"])
+            if job:
+                gone = t["state"] == "cancelled"
+                t["runs"].append({"machine": n, "id": job.split(":", 1)[1], "at": time.time()})
+                t.update(state="cancelled" if gone else "started", final=not machine_conf(n).get("caution"), note="")
+            elif "不足" not in why and "正在" not in why:       # not for want of room
+                t["failures"] = t.get("failures", 0) + 1
+                t.update(note=why[:200], state="failed" if t["failures"] >= 3 and t["state"] == "waiting" else t["state"])
+            keep_ticket(t)
+        say(f"{t['id']} -> {job or n + ': ' + why}")
+        flying.pop(t["id"], None)
+        if gone:
+            follow(n, job.split(":", 1)[1], "cancel")
+
+    while time.time() - idle < 60 or flying:
+        if not flying and os.stat(os.path.realpath(__file__)).st_mtime != version:      # a new flow goes on with it; the lock goes with the old one
             os.execv(sys.executable, [sys.executable, os.path.realpath(__file__), "dispatch"])
         CONF.update(json.load(open(os.path.join(ROOT, "machines.json"))))
         for t in tickets("done", "failed", "cancelled"):
             if time.time() - t["at"] > 7 * 86400:
                 os.unlink(os.path.join(QUEUE, t["id"][2:] + ".json"))
-        waiting, watched = tickets("waiting"), [t for t in tickets("started") if not t["final"]]
+        renewed = os.stat(os.path.realpath(__file__)).st_mtime != version        # then nothing new begins until those under way are done
+        waiting, watched = [t for t in tickets("waiting") if t["id"] not in flying and not renewed], [t for t in tickets("started") if not t["final"]]
         if waiting or watched:
             idle = time.time()
             ids = {}
@@ -1889,6 +1913,10 @@ def cmd_dispatch(a):
                         t.update(state="waiting", note=f"{n} 上的失败（退出码 {end['code']}）不算，换一台再跑", **{"not": [*t["not"], n]})
                     keep_ticket(t)
                 say(f"{t['id']} on {n}: {end} -> {t['state']}")
+            for n, threads, mem in list(flying.values()):
+                if rooms.get(n):
+                    rooms[n]["free"] -= threads
+                    rooms[n]["mem"] -= mem
             chosen, hold = [], None
             for t in waiting:
                 can = [n for n in allowed(t) if rooms.get(n) and rooms[n]["most"] >= t["threads"] and not (hold and hold["machine"] == n)]
@@ -1908,30 +1936,10 @@ def cmd_dispatch(a):
             with open(path + ".tmp", "w") as f:
                 json.dump(hold, f, ensure_ascii=False)
             os.replace(path + ".tmp", path)
-
-            def begin(x):
-                t, n = x
-                try:
-                    job, why = place(t, n)
-                except (OSError, subprocess.SubprocessError) as e:
-                    job, why = None, str(e)[:200]
-                with queue_lock():
-                    t = ticket(t["id"])
-                    if job:
-                        gone = t["state"] == "cancelled"
-                        t["runs"].append({"machine": n, "id": job.split(":", 1)[1], "at": time.time()})
-                        t.update(state="cancelled" if gone else "started", final=not machine_conf(n).get("caution"), note="")
-                    elif "不足" not in why and "正在" not in why:       # not for want of room
-                        t["failures"] = t.get("failures", 0) + 1
-                        t.update(note=why[:200], state="failed" if t["failures"] >= 3 and t["state"] == "waiting" else t["state"])
-                    keep_ticket(t)
-                say(f"{t['id']} -> {job or n + ': ' + why}")
-                if job and gone:
-                    follow(n, job.split(":", 1)[1], "cancel")
-            if chosen:
-                with concurrent.futures.ThreadPoolExecutor(len(chosen)) as pool:
-                    list(pool.map(begin, chosen))
-        time.sleep(6 if waiting or watched else 3)
+            for t, n in chosen:
+                flying[t["id"]] = (n, t["threads"], bytes_of(t["mem"]))
+                starts.submit(begin, t, n)
+        time.sleep(5 if waiting or watched else 3)
     return 0
 
 
