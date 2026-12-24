@@ -96,7 +96,7 @@ def job_script(name, phase, commits, job):
     script, *args = job.get("script", "").split() or [None]
     return "\n".join([
         "set -- " + " ".join(args), f"# ci {name}: {phase}", *(f"export {r.upper()}_COMMIT={sha}" for r, sha in commits.items()),
-        f"PHASE={phase} JOB={name} REPOS='{' '.join(commits)}'", open(os.path.join(jobs, "lib.sh")).read(),
+        f"PHASE={phase} JOB={name} OF_CI={'yes' if name in json.load(open(os.path.join(ROOT, 'ci.json')))['jobs'] else 'no'} REPOS='{' '.join(commits)}'", open(os.path.join(jobs, "lib.sh")).read(),
         *(f"cat > \"$OUT_DIR/{f}\" <<'END-OF-{f}'\n{open(os.path.join(jobs, f)).read()}\nEND-OF-{f}" for f in sorted(os.listdir(jobs)) if f.endswith((".py", ".json"))),
         open(os.path.join(jobs, script)).read() if script else job["cmd"]])
 
