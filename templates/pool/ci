@@ -5,6 +5,7 @@ usage: ci serve            every minute: look at the mains, start what is due, c
        ci status [REPO]    a line a repository, what fails, and what the jobs are at
        ci run JOB...       run these again though nothing has changed
        ci log JOB [-n N]   the log of a job's last run
+       ci train [N]        the merge train (train.py): what it does, and its events from number N on
 
 ci.json, beside machines.json, names the jobs: the repositories a job tests, its script (ci-jobs/), where it may run, and
 whether it is long. A job is due when one of its repositories (of those in "after", if it has that) has another commit than
@@ -33,7 +34,9 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.realpath(__file__))
-FILES = [os.path.join(ROOT, f) for f in ("ci", "flow", "ci.json", "machines.json")]
+sys.path.insert(0, ROOT)
+import train        # noqa: E402  the merge train, beside this file
+FILES = [os.path.join(ROOT, f) for f in ("ci", "train.py", "flow", "ci.json", "machines.json")]
 HIDE = [(re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x08\x0b-\x1f\x7f]"), ""), (re.compile(r"\b(gh[pousr]_|github_pat_)\w{16,}"), "<token>"),
         (re.compile(r"\b(?!127\.0\.0\.1\b)\d{1,3}(\.\d{1,3}){3}\b"), "<address>"), (re.compile(r"/(home|Users)/[\w.-]+"), "~")]
 log = logging.getLogger("ci")
@@ -116,6 +119,7 @@ class CI:
         for name in self.jobs:
             self.state["jobs"].setdefault(name, {})
         self.sent = ("", 0)
+        self.train = train.Train(self, flow)
 
     def save(self):
         with open(self.path + ".tmp", "w") as f:
@@ -144,12 +148,18 @@ class CI:
                 if sha and self.state["heads"].get(repo) != sha:
                     log.info("%s is at %s", repo, sha[:9])
                     self.state["heads"][repo] = sha
+        self.look_at_jobs()
+
+    def look_at_jobs(self):
         for name, job in self.jobs.items():
             s, commits = self.state["jobs"][name], self.commits(name)
             force = os.path.join(self.dir, f"run-{name}")
             if os.path.exists(force):
                 os.unlink(force)
                 s["force"] = True
+            clock = [time.mktime(time.strptime(f"{time.strftime('%F')} {t}", "%Y-%m-%d %H:%M")) for t in job.get("at", [])]
+            if any(s.get("asked", 0) < t <= time.time() < t + 3600 for t in clock):         # "at": ["07:00", ...], on these commits or others
+                s.update(asked=int(time.time()), force=True)
             last = (s.get("last") or {}).get("commits") or {}
             due = None not in commits.values() and (s.get("force") or any(commits[r] != last.get(r) for r in job.get("after", commits)))
             s["due"] = (s.get("due") or int(time.time())) if due and not s.get("phase") else None
@@ -162,6 +172,8 @@ class CI:
     def commits(self, name):
         """What the job would test now: the heads; for one with "of" the commits of that job's last green run."""
         job = self.jobs[name]
+        if job.get("of") == "train":
+            return {r: self.train.commits().get(r) for r in job["repos"]}
         green = (self.state["jobs"].get(job.get("of"), {}).get("green") or {}).get("commits")
         have = self.state["heads"] if not job.get("of") else {**self.state["heads"], **green} if green else {}
         return {r: have.get(r) for r in job["repos"]}
@@ -209,7 +221,7 @@ class CI:
                 # It says nothing of the commits: what was known stays, and it runs again when they move or with `ci run`.
                 log.info("%s: cancelled by hand", name)
                 s.update(phase=None, lost=0, now=None, force=None, due=None, why="cancelled by hand",
-                         last={"parts": {}, "at": int(time.time()), "secs": 0, "where": "/".join(s["place"][:2]), **(s.get("last") or {}), "commits": s["commits"]})
+                         last={"parts": {}, "at": int(time.time()), "secs": 0, "where": "/".join(s["place"][:2]), **(s.get("last") or {}), "commits": s["commits"], "cancelled": True})
             elif s["phase"] == "fetch" and j.get("reason"):
                 if j["code"] == 0:
                     # What another machine has built already is copied, not built again: the lines "NEED KEY" of the log.
@@ -291,7 +303,7 @@ class CI:
             sum(gib(o.get("mem")) for o in owned) - gib(mem)
         if self.jobs[name].get("long") and not self.leaves_room(name, m, threads):
             return None
-        keep = 0 if self.jobs[name].get("long") else self.conf["keep_free"].get(m, 1)
+        keep = 0 if self.jobs[name].get("long") or self.jobs[name].get("of") == "train" else self.conf["keep_free"].get(m, 1)
         least = min((o for o in slots.values() if not o.get("owner")), key=lambda o: gib(o["mem"]))
         return [m, slot, threads, mem] if free >= keep * least["threads"] and left >= keep * gib(least["mem"]) else None
 
@@ -371,7 +383,7 @@ class CI:
             if v["state"] == "green" and not v["parts"]:
                 v["state"] = "none"
         return {"at": int(time.time()), "repos": repos, "jobs": jobs, "errors": self.state["errors"], "notes": self.conf.get("notes", []),
-                "round": self.conf.get("round")}        # the job whose last green run the page shows
+                "round": self.conf.get("round"), "train": self.train.view() if self.conf.get("train") else None}        # the job whose last green run the page shows
 
     def publish(self):
         if self.conf.get("page") is False:
@@ -401,6 +413,12 @@ class CI:
     def tick(self):
         self.look()
         self.poll()
+        try:
+            self.train.step()
+            self.trouble("the train", None)
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            self.trouble("the train", str(e)[:300])
+        self.look_at_jobs()             # what the train has just asked for
         self.place()
         self.clean()
         self.save()
@@ -410,7 +428,7 @@ class CI:
 def version():
     """What the service was started from; None while a file is not whole."""
     try:
-        for f in FILES[2:]:
+        for f in FILES[3:]:
             json.load(open(f))
         return [hashlib.sha256(open(f, "rb").read()).hexdigest() for f in FILES]
     except (OSError, ValueError):
@@ -469,7 +487,7 @@ def status(ci, only):
 
 def main():
     ap = argparse.ArgumentParser(prog="ci", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["serve", "status", "run", "log"])
+    ap.add_argument("cmd", choices=["serve", "status", "run", "log", "train"])
     ap.add_argument("names", nargs="*")
     ap.add_argument("-n", type=int, default=200)
     a = ap.parse_args()
@@ -478,6 +496,14 @@ def main():
         return serve(ci)
     if a.cmd == "status":
         return status(ci, a.names)
+    if a.cmd == "train":        # what the authors must hear, from event number NAME on
+        t = ci.state["train"]
+        run = t["run"]
+        print(f"train {run['n']}: {', '.join(s['branch'] for s in run['stack'])} as {run['tip'][:9]} for {span(time.time() - run['at'])}" if run else "no train")
+        for i, e in enumerate(t["events"]):
+            if not a.names or i >= int(a.names[0]):
+                print(f"{i} {time.strftime('%H:%M', time.localtime(e['at']))} {e['what']} {e.get('author', '')}: {e['text']}")
+        return
     for name in a.names:
         if name not in ci.jobs:
             sys.exit(f"ci: no job {name} ({', '.join(ci.jobs)})")

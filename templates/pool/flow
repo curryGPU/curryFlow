@@ -67,6 +67,8 @@ def shared():
     return [*SSH, "-o", "ControlMaster=auto", "-o", "ControlPersist=5m", "-o", f"ControlPath={path}/%C"]
 
 
+# The request and the program go over stdin: as an argument the request could have 128 KiB at most.
+BOOT = "import base64,json,sys; REQ=json.loads(base64.b64decode(sys.stdin.readline())); exec(sys.stdin.read())"
 REMOTE_PY = r'''
 import base64, calendar, collections, concurrent.futures, ctypes, fcntl, glob, gzip, json, os, pwd, re, resource, select, shlex, shutil, signal, struct, subprocess, sys, threading, time
 
@@ -1032,6 +1034,13 @@ def op_start():
             'if [ -r /run/cf-gh-token ]; then export GH_TOKEN="$(tr -d \'\\r\\n\' </run/cf-gh-token)"; fi; '
             f'exec timeout --signal=TERM --kill-after=15 {timeout_s}s bash -c "$1"'
         )
+        if len(cmd_str.encode()) > 60000:           # one argument has 128 KiB at most
+            path = os.path.join(home, f"job-{rid}.sh")
+            for old in glob.glob(os.path.join(home, "job-*.sh")):
+                os.unlink(old)
+            with open(path, "w") as f:
+                f.write(cmd_str)
+            cmd_str = f". {shlex.quote(path)}"
         run_args.extend([image, "bash", "-c", inner, "cf-job", cmd_str])
 
         with open(lock_path, "w") as lf:
@@ -1662,13 +1671,12 @@ def route(name):
 
 
 def remote_call(name, req, capture=True, timeout=None):
-    payload = base64.b64encode(json.dumps({**req, "machine": name}).encode()).decode()
-    boot = f"import base64,json,sys; REQ=json.loads(base64.b64decode({payload!r})); exec(sys.stdin.read())"
-    ways = [[sys.executable, "-c", boot]] if local(name) else [[*ssh, route(name), f"python3 -c {shlex.quote(boot)}"] for ssh in
+    text = base64.b64encode(json.dumps({**req, "machine": name}).encode()).decode() + "\n" + REMOTE_PY
+    ways = [[sys.executable, "-c", BOOT]] if local(name) else [[*ssh, route(name), f"python3 -c {shlex.quote(BOOT)}"] for ssh in
                                                               ([SSH] if req["op"] == "start" else [shared(), SSH])]
     for cmd in ways:                # when the shared connection is dead, once more with one of its own
         try:
-            r = subprocess.run(cmd, input=REMOTE_PY, text=True,
+            r = subprocess.run(cmd, input=text, text=True,
                                stdout=subprocess.PIPE if capture else None, timeout=timeout)
         except subprocess.TimeoutExpired:
             return 255, ""
@@ -1787,10 +1795,9 @@ def follow(machine, rid, op="wait", still=lambda: True):
     m = machine_conf(machine)
     while still():
         payload = base64.b64encode(json.dumps({"op": op, "machine": machine, "id": rid, "mconf": m}).encode()).decode()
-        boot = f"import base64,json,sys; REQ=json.loads(base64.b64decode({payload!r})); exec(sys.stdin.read())"
-        cmd = [sys.executable, "-c", boot] if local(machine) else [*SSH, route(machine), f"python3 -c {shlex.quote(boot)}"]
+        cmd = [sys.executable, "-c", BOOT] if local(machine) else [*SSH, route(machine), f"python3 -c {shlex.quote(BOOT)}"]
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        p.stdin.write(REMOTE_PY)
+        p.stdin.write(payload + "\n" + REMOTE_PY)
         p.stdin.close()
         try:
             for line in p.stdout:
@@ -1917,7 +1924,7 @@ def run_queued(a):
     sha, mine = resolve(a, project["repo"])
     now = time.time()
     t = {"id": f"q:{time.strftime('%m%d-%H%M%S')}-{os.urandom(2).hex()}", "at": now, "first": a.first or "", "machine": a.machine, "os": a.os,
-         "trusted": a.trusted, "certain": a.certain, "not": a.not_, "threads": threads, "mem": mem, "timeout": a.timeout, "project": a.project, "commit": sha, "local": mine, "cwd": os.getcwd(),
+         "trusted": a.trusted, "certain": a.certain, "keep": a.keep, "not": a.not_, "threads": threads, "mem": mem, "timeout": a.timeout, "project": a.project, "commit": sha, "local": mine, "cwd": os.getcwd(),
          "needs": a.needs or [], "options": [x for k in ("slot", "cpus", "gpu", "image", "platform") if getattr(a, k) for x in ("--" + k, str(getattr(a, k)))] +
          [x for x, on in (("--isolated", a.isolated), ("--keys", a.keys), ("--clean", a.clean)) if on] + ["--timeout", str(a.timeout)],
          "command": a.command, "who": who(), "state": "waiting", "runs": [], "note": ""}
@@ -1942,7 +1949,7 @@ def end_queued(tid):
     said = seen = None
     while True:
         t = ticket(tid)
-        if t["state"] in ("failed", "cancelled") and not t["runs"]:
+        if t["state"] == "cancelled" and t["note"] or t["state"] in ("failed", "cancelled") and not t["runs"]:
             die(f"{tid} 没有跑：{t['note'] or '取消了'}")
         if t["state"] == "waiting":
             dispatcher()
@@ -1990,6 +1997,59 @@ def place(t, machine):
     return None, next((x for x in reversed(lines) if x.startswith("flow[")), lines[-1] if lines else "没有回答")
 
 
+def github(repo, *args, timeout=25):
+    """git ARGS with "URL" for the repository, over ssh and https by turns: now one fails, now the other. None when neither answers."""
+    for way in (repo, re.sub(r"^git@github\.com:", "https://github.com/", repo)) * 2:
+        try:
+            r = subprocess.run(["git", *(way if a == "URL" else a for a in args)], capture_output=True, text=True, timeout=timeout,
+                               env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=10"})
+        except subprocess.TimeoutExpired:
+            continue
+        if r.returncode == 0:
+            return r.stdout
+    return None
+
+
+def outdated(projects):
+    """[(project, commit, branch, its new commit)] of commits that stood at the end of a branch when we last looked and that
+    another one has followed since. One that ends another branch, or is main, is not outdated."""
+    path, gone = os.path.join(QUEUE, "tips"), []
+    tips = jload(path) or {}
+    for p in projects:
+        out = github(CONF["projects"][p]["repo"], "ls-remote", "--heads", "URL")
+        if out is None:
+            continue
+        now = {ref[11:]: sha for sha, ref in (x.split("\t") for x in out.splitlines())}
+        for b, sha in tips.get(p, {}).items():
+            if b != "main" and now.get(b, sha) != sha and sha not in now.values():
+                gone.append((p, sha, b, now[b]))
+        tips[p] = now
+    with open(path + ".tmp", "w") as f:
+        json.dump(tips, f)
+    os.replace(path + ".tmp", path)
+    return gone
+
+
+def end_outdated(say):
+    """Ends what waits and what runs for a commit that its own branch has left behind; not a job that says --keep."""
+    mine = [t for t in tickets("waiting", "started") if not t.get("keep")]
+    live = [t for t in mine if t["state"] == "waiting" or time.time() - t["runs"][-1]["at"] < t.get("timeout", 14400) + 600]
+    for p, sha, b, new in outdated(sorted({t["project"] for t in live if t["project"] in CONF["projects"]})):
+        for t in live:
+            if (t["project"], t["commit"]) != (p, sha):
+                continue
+            why = f"分支 {b} 已有新提交 {new[:9]}，这个作业测的是旧的 {sha[:9]}，取消了（要留就加 --keep）"
+            with queue_lock():
+                t = ticket(t["id"])
+                if t["state"] not in ("waiting", "started"):
+                    continue
+                keep_ticket({**t, "state": "cancelled", "final": True, "note": why})
+            say(f"{t['id']}: {why}")
+            if t["runs"]:
+                run = t["runs"][-1]
+                remote_call(run["machine"], {"op": "cancel", "id": run["id"], "mconf": machine_conf(run["machine"])}, timeout=60)
+
+
 def cmd_dispatch(a):
     os.makedirs(QUEUE, mode=0o700, exist_ok=True)
     lock = open(os.path.join(QUEUE, "dispatcher"), "w")
@@ -2024,7 +2084,11 @@ def cmd_dispatch(a):
         if gone:
             follow(n, job.split(":", 1)[1], "cancel")
 
+    looked = 0
     while time.time() - idle < 60 or flying:
+        if time.time() - looked > 60:
+            looked = time.time()
+            starts.submit(lambda: end_outdated(say))
         if not flying and os.stat(os.path.realpath(__file__)).st_mtime != version:      # a new flow goes on with it; the lock goes with the old one
             os.execv(sys.executable, [sys.executable, os.path.realpath(__file__), "dispatch"])
         CONF.update(json.load(open(os.path.join(ROOT, "machines.json"))))
@@ -2298,6 +2362,7 @@ def main():
     r.add_argument("--queue", action="store_true", help="点了名的机器没空时也排队等它，而不是报错")
     r.add_argument("--first", metavar="WHY", help="排在别人前面，写明为什么（发布的修复）")
     r.add_argument("--trusted", action="store_true", help="不去硬件不可靠的机器（发布候选、要当证据的结果）")
+    r.add_argument("--keep", action="store_true", help="分支有了新提交也接着跑（拿这个提交当对照）")
     r.add_argument("--certain", action="store_true", help="--mem 写的真会用到（例如很大的链接）：不超额放，也不会为别人让出内存")
     r.add_argument("--not", dest="not_", action="append", default=[], metavar="M", help="不去这台")
     r.add_argument("--os", choices=("linux", "mac", "any"), default="linux", help="不点名时去哪种机器")
