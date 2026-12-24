@@ -97,7 +97,7 @@ def job_script(name, phase, commits, job):
     return "\n".join([
         "set -- " + " ".join(args), f"# ci {name}: {phase}", *(f"export {r.upper()}_COMMIT={sha}" for r, sha in commits.items()),
         f"PHASE={phase} JOB={name} REPOS='{' '.join(commits)}'", open(os.path.join(jobs, "lib.sh")).read(),
-        *(f"cat > \"$OUT_DIR/{f}\" <<'END-OF-{f}'\n{open(os.path.join(jobs, f)).read()}\nEND-OF-{f}" for f in sorted(os.listdir(jobs)) if f.endswith(".py")),
+        *(f"cat > \"$OUT_DIR/{f}\" <<'END-OF-{f}'\n{open(os.path.join(jobs, f)).read()}\nEND-OF-{f}" for f in sorted(os.listdir(jobs)) if f.endswith((".py", ".json"))),
         open(os.path.join(jobs, script)).read() if script else job["cmd"]])
 
 
@@ -235,6 +235,8 @@ class CI:
     def fits(self, name, place):
         """[machine, slot, threads, mem] when the job can start at PLACE ("machine/slot[:threads:mem]") now. Of the slots that
         are nobody's, keep_free of the machine stay free for work by hand."""
+        if self.jobs[name].get("long") and self.conf.get("hold_long"):       # why: nothing long begins
+            return None
         where, _, size = place.partition(":")
         m, slot = where.split("/")
         conf, running = self.pool["machines"][m], [j for j in self.seen.get(m, []) if not j.get("reason")]
