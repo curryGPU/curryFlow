@@ -153,7 +153,7 @@ class CI:
             last = (s.get("last") or {}).get("commits") or {}
             due = None not in commits.values() and (s.get("force") or any(commits[r] != last.get(r) for r in job.get("after", commits)))
             s["due"] = (s.get("due") or int(time.time())) if due and not s.get("phase") else None
-            if job.get("long") and not s.get("phase"):
+            if not s.get("phase"):
                 held = self.held(name) and "held " + self.held(name)
                 s["why"] = held or (None if (s.get("why") or "").startswith("held ") else s.get("why"))
                 if held:
@@ -167,8 +167,8 @@ class CI:
         return {r: have.get(r) for r in job["repos"]}
 
     def held(self, name):
-        """Why a long job does not begin: "hold_long" of ci.json, but for those in "hold_except"."""
-        return self.jobs[name].get("long") and name not in self.conf.get("hold_except", []) and self.conf.get("hold_long") or None
+        """Why a job does not begin: "hold": {JOB: WHY} of ci.json; for a long one "hold_long", but for those in "hold_except"."""
+        return self.conf.get("hold", {}).get(name) or self.jobs[name].get("long") and name not in self.conf.get("hold_except", []) and self.conf.get("hold_long") or None
 
     # -------- what runs
 
