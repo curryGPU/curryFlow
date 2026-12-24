@@ -50,7 +50,18 @@ TIMEOUT_MAX = 86400
 RETRY = 15
 VERDICT = {"exit": "结束", "timeout": "超时", "cancelled": "已取消", "error": "没跑起来", "lost": "丢了"}
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15",
-       "-o", "ServerAliveCountMax=4"]
+       "-o", "ServerAliveCountMax=3"]
+
+
+def shared():
+    """SSH over one connection for all short calls of this user to a machine, which stays five minutes after the last one. Not for
+    a job's start, which must not run twice, a wait, which would keep one of its few sessions, or much data."""
+    path = os.path.expanduser("~/curryflow/cm")
+    if len(path) > 45:              # a socket's name has at most 104 characters on macOS; %C and ssh's own suffix take 58
+        return SSH
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return [*SSH, "-o", "ControlMaster=auto", "-o", "ControlPersist=5m", "-o", f"ControlPath={path}/%C"]
+
 
 REMOTE_PY = r'''
 import base64, calendar, collections, concurrent.futures, ctypes, fcntl, glob, gzip, json, os, pwd, re, resource, shlex, shutil, signal, struct, subprocess, sys, threading, time
@@ -1464,15 +1475,16 @@ def route(name):
 def remote_call(name, req, capture=True, timeout=None):
     payload = base64.b64encode(json.dumps({**req, "machine": name}).encode()).decode()
     boot = f"import base64,json,sys; REQ=json.loads(base64.b64decode({payload!r})); exec(sys.stdin.read())"
-    if local(name):
-        cmd = [sys.executable, "-c", boot]
-    else:
-        cmd = [*SSH, route(name), f"python3 -c {shlex.quote(boot)}"]
-    try:
-        r = subprocess.run(cmd, input=REMOTE_PY, text=True,
-                           stdout=subprocess.PIPE if capture else None, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return 255, ""
+    ways = [[sys.executable, "-c", boot]] if local(name) else [[*ssh, route(name), f"python3 -c {shlex.quote(boot)}"] for ssh in
+                                                              ([SSH] if req["op"] == "start" else [shared(), SSH])]
+    for cmd in ways:                # when the shared connection is dead, once more with one of its own
+        try:
+            r = subprocess.run(cmd, input=REMOTE_PY, text=True,
+                               stdout=subprocess.PIPE if capture else None, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return 255, ""
+        if r.returncode != 255:
+            break
     return r.returncode, r.stdout or ""
 
 

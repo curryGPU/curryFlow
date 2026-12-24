@@ -366,8 +366,13 @@ class CI:
         body = json.dumps({**view, "at": 0}, ensure_ascii=False)
         if body == self.sent[0] and time.time() - self.sent[1] < 300:
             return
-        code, _, err = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", self.pool["page"],
-                            "cat > curryflow/ci.json.tmp && mv curryflow/ci.json.tmp curryflow/ci.json"], 45, input=json.dumps(view, ensure_ascii=False))
+        cm = os.path.expanduser("~/curryflow/cm")       # one connection for all of them; when it is dead, one more try without
+        os.makedirs(cm, mode=0o700, exist_ok=True)
+        for share in (["-o", "ControlMaster=auto", "-o", "ControlPersist=5m", "-o", f"ControlPath={cm}/%C"], []):
+            code, _, err = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", *share, self.pool["page"],
+                                "cat > curryflow/ci.json.tmp && mv curryflow/ci.json.tmp curryflow/ci.json"], 45, input=json.dumps(view, ensure_ascii=False))
+            if code != 255:
+                break
         self.trouble("machines page", "not taken: " + err if code else None)
         if not code:
             self.sent = (body, time.time())
