@@ -650,7 +650,7 @@ def op_room():
     """What a job without a slot could get now, and what became of the jobs in "ids"."""
     m = REQ["mconf"]
     pool, cpus = pool_spec(m), set(cpu_list(pool_spec(m)["cpus"]))
-    used_cpus, used_mem, *_ = in_use(m.get("slots") or {})
+    used_cpus, used_mem, _, _, dirs = in_use(m.get("slots") or {})
     ended = {}
     for rid in REQ.get("ids") or []:
         try:
@@ -659,7 +659,8 @@ def op_room():
             d = {"code": 255, "reason": "lost"}
         if d:
             ended[rid] = {k: d.get(k) for k in ("code", "reason")}
-    print(json.dumps({"free": len(cpus - used_cpus), "threads": len(cpus), "most": pool.get("job_threads") or len(cpus),
+    full = pool.get("jobs") and len(dirs) >= pool["jobs"]
+    print(json.dumps({"free": 0 if full else len(cpus - used_cpus), "threads": len(cpus), "most": pool.get("job_threads") or len(cpus),
                       "mem": mem_bytes(pool["mem"]) - used_mem, "ended": ended}))
 
 def op_start():
@@ -738,6 +739,10 @@ def op_start():
         if NATIVE:
             sweep_old()
         used_cpus, used_mem, used_gpus, used_slots, used_workdirs = in_use(slots_cfg, slot)
+        if pool.get("jobs") and len(used_workdirs) >= pool["jobs"]:
+            die(f"这台机器一次只接 {pool['jobs']} 个作业，现在的作业数已满，不足以再放", 99)
+        if pool.get("job_seconds") and int(REQ["timeout"]) > pool["job_seconds"]:
+            die(f"这台机器只接 {pool['job_seconds']} 秒以内的作业（--timeout {REQ['timeout']}）", 99)
 
         if slot and slot in used_slots:
             die(f"槽位 {slot} 正在运行作业 {used_slots[slot]}（flow wait / flow cancel，或省略 --slot 动态分配空闲核）", 99)
@@ -1567,7 +1572,21 @@ def resolve(a, repo):
     rev = a.commit or "main"
     if SHA.fullmatch(rev):
         return rev, False
-    out = git("ls-remote", repo, rev, f"refs/heads/{rev}", f"refs/tags/{rev}")
+    said = []
+    for way in (repo, re.sub(r"^git@github\.com:", "https://github.com/", repo)) * 2:      # now ssh fails, now https
+        try:
+            r = subprocess.run(["git", "ls-remote", way, rev, f"refs/heads/{rev}", f"refs/tags/{rev}"], capture_output=True, text=True, timeout=25,
+                               env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=10"})
+        except subprocess.TimeoutExpired:
+            said.append(f"{way.split(':')[0]}: 25 秒没有回答")
+            continue
+        if r.returncode == 0:
+            break
+        said.append(f"{way.split(':')[0]}: " + " / ".join(x for x in r.stderr.strip().splitlines() if x))
+        time.sleep(2)
+    else:
+        die(f"问不到 GitHub 上的 {rev}：{'；'.join(dict.fromkeys(said))}")
+    out = r.stdout.strip()
     refs = {ref: sha for sha, ref in (line.split("\t") for line in out.splitlines() if "\t" in line)}
     for name in (f"refs/heads/{rev}", f"refs/tags/{rev}^{{}}", f"refs/tags/{rev}", rev):
         if name in refs:
@@ -1747,7 +1766,8 @@ def allowed(t):
             ok = name == t["machine"]
         else:
             kind = {"docker": "linux", "native": "mac"}.get(m.get("runtime"))
-            ok = m.get("auto") and t["os"] in (kind, "any") and not (m.get("caution") and t["trusted"])
+            seconds = (m.get("pool") or {}).get("job_seconds")
+            ok = m.get("auto") and t["os"] in (kind, "any") and not (m.get("caution") and t["trusted"]) and not (seconds and t.get("timeout", 14400) > seconds)
         if ok and not m.get("closed") and name not in t["not"]:
             out.append(name)
     return out
@@ -1768,7 +1788,7 @@ def run_queued(a):
     sha, mine = resolve(a, project["repo"])
     now = time.time()
     t = {"id": f"q:{time.strftime('%m%d-%H%M%S')}-{os.urandom(2).hex()}", "at": now, "first": a.first or "", "machine": a.machine, "os": a.os,
-         "trusted": a.trusted, "not": a.not_, "threads": threads, "mem": mem, "project": a.project, "commit": sha, "local": mine, "cwd": os.getcwd(),
+         "trusted": a.trusted, "not": a.not_, "threads": threads, "mem": mem, "timeout": a.timeout, "project": a.project, "commit": sha, "local": mine, "cwd": os.getcwd(),
          "needs": a.needs or [], "options": [x for k in ("slot", "cpus", "gpu", "image", "platform") if getattr(a, k) for x in ("--" + k, str(getattr(a, k)))] +
          [x for x, on in (("--isolated", a.isolated), ("--keys", a.keys), ("--clean", a.clean)) if on] + ["--timeout", str(a.timeout)],
          "command": a.command, "who": who(), "state": "waiting", "runs": [], "note": ""}
