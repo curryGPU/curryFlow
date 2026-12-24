@@ -85,7 +85,7 @@ curryPlan 机                收心跳、出"机器"页，每分钟自动同步�
 作业可以换用机器在 `machines.json` 的 `images` 里登记的镜像，核、内存、槽位、提交和排队照旧：
 
 ```sh
-flow run --machine <机器> --image eda --threads 8 --mem 32GiB --project <项目> --here -- 'vcs -full64 -sverilog top.sv && ./simv'
+flow run --machine <机器> --image <镜像名> --threads 8 --mem 32GiB --project <项目> --here -- './build.sh'
 ```
 
 - 登记项：`image`、`env`（作业只有这些变量，没有机器的 `env` 和代理）、`network`（本机的 docker 网络）、`hosts`（主机名 → 本机在跑的容器，
@@ -116,7 +116,7 @@ ci log 作业 -n 400
 作业可以换用机器在 `machines.json` 的 `images` 里登记的镜像，核、内存、槽位、提交和排队照旧：
 
 ```sh
-flow run --machine <机器> --image eda --threads 8 --mem 32GiB --project <项目> --here -- 'vcs -full64 -sverilog top.sv && ./simv'
+flow run --machine <机器> --image <镜像名> --threads 8 --mem 32GiB --project <项目> --here -- './build.sh'
 ```
 
 - 登记项：`image`、`env`（作业只有这些变量，没有机器的 `env` 和代理）、`network`（本机的 docker 网络）、`hosts`（主机名 → 本机在跑的容器，
