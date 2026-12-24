@@ -1447,7 +1447,7 @@ def main():
     r.add_argument("--mem", help="容器内存上限（如 64GiB）")
     r.add_argument("--gpu", help="容器挂载的 GPU 编号（如 0 或 none）")
     r.add_argument("--platform", help="Docker 容器架构（如 linux/arm64 或 linux/amd64）")
-    r.add_argument("--image", help="用机器登记的另一个镜像（machines.json 的 images），如 eda")
+    r.add_argument("--image", help="用机器登记的另一个镜像（machines.json 的 images）")
     r.add_argument("--project", required=True)
     g = r.add_mutually_exclusive_group()
     g.add_argument("--commit")
