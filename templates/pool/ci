@@ -325,10 +325,11 @@ class CI:
         return [m, slot, threads, mem] if free >= keep * least["threads"] and left >= keep * gib(least["mem"]) else None
 
     def make_way(self):
-        """A train goes first: a long job in a slot of ci ends when one begins, and starts again when none runs."""
+        """A train goes first: a long job in a slot of ci ends when one begins, and starts again when none runs. Those in "stay" end
+        their run first: the train finds another place."""
         for name, s in self.state["jobs"].items() if self.train.t.get("run") else ():
             m, slot = s["place"][:2] if s.get("phase") and s.get("id") and self.jobs.get(name, {}).get("long") else (None, None)
-            if not m or not self.pool["machines"][m]["slots"].get(slot, {}).get("owner"):
+            if not m or not self.pool["machines"][m]["slots"].get(slot, {}).get("owner") or name in self.conf.get("stay", []):
                 continue
             code, _, err = flow("cancel", f"{m}:{s['id']}")
             if code:
