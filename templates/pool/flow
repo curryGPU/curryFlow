@@ -1864,7 +1864,9 @@ def cmd_dispatch(a):
                 gone = t["state"] == "cancelled"
                 t["runs"].append({"machine": n, "id": job.split(":", 1)[1], "at": time.time()})
                 t.update(state="cancelled" if gone else "started", final=not machine_conf(n).get("caution"), note="")
-            elif "不足" not in why and "正在" not in why:       # not for want of room
+            elif "不足" in why or "正在" in why:               # somebody was quicker
+                t["note"] = ""
+            else:
                 t["failures"] = t.get("failures", 0) + 1
                 t.update(note=why[:200], state="failed" if t["failures"] >= 3 and t["state"] == "waiting" else t["state"])
             keep_ticket(t)
@@ -1889,7 +1891,7 @@ def cmd_dispatch(a):
                 ids.setdefault(t["runs"][-1]["machine"], []).append(t["runs"][-1]["id"])
             names = sorted({n for t in waiting for n in allowed(t)} | set(ids))
             with concurrent.futures.ThreadPoolExecutor(len(names) or 1) as pool:
-                asked = dict(zip(names, pool.map(lambda n: remote_call(n, {"op": "room", "mconf": machine_conf(n), "ids": ids.get(n, [])}, timeout=45), names)))
+                asked = dict(zip(names, pool.map(lambda n: remote_call(n, {"op": "room", "mconf": machine_conf(n), "ids": ids.get(n, [])}, timeout=12), names)))      # who is slower is asked again in the next round
             rooms = {}
             for n, (code, out) in asked.items():
                 try:
@@ -1938,6 +1940,9 @@ def cmd_dispatch(a):
             os.replace(path + ".tmp", path)
             for t, n in chosen:
                 flying[t["id"]] = (n, t["threads"], bytes_of(t["mem"]))
+                with queue_lock():
+                    if ticket(t["id"])["state"] == "waiting":
+                        keep_ticket({**ticket(t["id"]), "note": f"正在 {n} 上开始" + ("，先拷编好的东西" if t["needs"] else "")})
                 starts.submit(begin, t, n)
         time.sleep(5 if waiting or watched else 3)
     return 0
