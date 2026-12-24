@@ -9,6 +9,8 @@ usage: flow run --machine M [--slot S] [--threads N | --cpus SPEC] [--mem SIZE] 
        flow wait [M:]ID          (also: flow attach) follow a job container to completion
        flow cancel [M:]ID        stop and clean up a running job container
        flow log [M:]ID [-n N]    tail a job container's stdout/stderr log
+       flow sweep --machine M    an ended job becomes two files, ~/curryflow/ended/<id>.json and .log.gz, kept for 7 days; its
+                                 container goes half an hour after its end. The heartbeat does this every minute
        flow ls [--machine M]...  list running/recent job containers and host alerts across the pool
 
 --isolated is for ci: the job has a work tree of its own (<slot directory>-ci) and no SSH keys, GitHub token or proxy.
@@ -51,7 +53,7 @@ SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAli
        "-o", "ServerAliveCountMax=4"]
 
 REMOTE_PY = r'''
-import base64, calendar, collections, concurrent.futures, ctypes, fcntl, glob, json, os, pwd, re, resource, shlex, shutil, signal, struct, subprocess, sys, time
+import base64, calendar, collections, concurrent.futures, ctypes, fcntl, glob, gzip, json, os, pwd, re, resource, shlex, shutil, signal, struct, subprocess, sys, threading, time
 
 os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", "")
 NATIVE = (REQ.get("mconf") or {}).get("runtime") == "native"
@@ -60,6 +62,8 @@ BASE = os.path.expanduser("~/curryflow")
 TOKEN_FILE = os.path.expanduser("~/.config/curryflow/github-token")
 SSH_MOUNT = "/opt/cf-ssh"
 KEEP = 7 * 86400
+GRACE = 1800
+ENDED = os.path.join(BASE, "ended")
 TMPDIR_KEEP = 3 * 86400
 SLOT_MAX = 50 << 30
 LOG_MAX = 256 << 20
@@ -126,11 +130,11 @@ def docker_runner():
         die("宿主机未安装 Docker", 99)
     r = subprocess.run(["docker", "info"], capture_output=True, timeout=15)
     if r.returncode == 0:
-        return lambda args, **kw: subprocess.run(["docker", *args], **kw)
+        return lambda args, popen=False, **kw: (subprocess.Popen if popen else subprocess.run)(["docker", *args], **kw)
     if shutil.which("sg"):
         r2 = subprocess.run(["sg", "docker", "-c", "docker info"], capture_output=True, timeout=15)
         if r2.returncode == 0:
-            return lambda args, **kw: subprocess.run(["sg", "docker", "-c", shlex.join(["docker", *args])], **kw)
+            return lambda args, popen=False, **kw: (subprocess.Popen if popen else subprocess.run)(["sg", "docker", "-c", shlex.join(["docker", *args])], **kw)
     die("无法连接 Docker daemon（检查 docker 服务与用户组权限）", 99)
 
 DOCKER = None
@@ -300,40 +304,106 @@ def active_reservations():
                 pass
     return out
 
-def inspect_all_cf(include_exited=True):
-    args = ["ps", "-aq" if include_exited else "-q", "--filter", "label=curryflow=1"]
-    ids = dkr(args).stdout.split()
-    if not ids:
-        return []
-    r = dkr(["inspect", *ids])
-    return json.loads(r.stdout or "[]") if r.returncode == 0 else []
+CF_LABELS = ("id", "machine", "slot", "project", "commit", "who", "cmd", "start", "timeout", "cpus", "mem", "gpu", "workdir", "image")
+
+def ps_cf(*filters, everything=False):
+    """Our containers as `docker ps` tells them, in the shape of `docker inspect`. All that flow needs stands in the labels, and ps
+    reads them from memory, while inspect waits for every container that is just being started or removed."""
+    form = "{{.ID}}\t{{.Names}}\t{{.State}}\t" + "\t".join('{{.Label "cf.%s"}}' % x for x in CF_LABELS)
+    r = dkr(["ps", *(["-a"] if everything else []), "--filter", "label=curryflow=1", *(x for f in filters for x in ("--filter", f)), "--format", form], check=True)
+    out = []
+    for line in r.stdout.splitlines():
+        cid, name, status, *labels = line.split("\t")
+        out.append({"Id": cid, "Name": "/" + name, "HostConfig": {}, "State": {"Status": status, "Running": status in ("running", "paused", "restarting")},
+                    "Config": {"Labels": {"curryflow": "1", **{f"cf.{k}": v for k, v in zip(CF_LABELS, labels)}}}})
+    return out
 
 def sweep_old():
+    """What is older than KEEP and is not docker's."""
     now = time.time()
     if NATIVE:
         for jd in glob.glob(os.path.join(jobs_dir(), "*-*")):
             if now - os.stat(jd).st_mtime > KEEP and not held(jd):
                 shutil.rmtree(jd, ignore_errors=True)
         return
-    for c in inspect_all_cf(include_exited=True):
-        st = c.get("State") or {}
-        if st.get("Running"):
-            continue
-        fin = parse_iso_ts(st.get("FinishedAt")) or parse_iso_ts(c.get("Created")) or 0
-        if fin and now - fin > KEEP:
-            dkr(["rm", "-f", "-v", c["Id"]], timeout=30)     # -v: the volumes an image declares
-            rid = ((c.get("Config") or {}).get("Labels") or {}).get("cf.id")
-            if rid:
-                try:
-                    os.unlink(os.path.join(BASE, "meta", f"{rid}.json"))
-                except OSError:
-                    pass
-    for mp in glob.glob(os.path.join(BASE, "meta", "*.json")):
+    for d, keep in ((ENDED, KEEP), (os.path.join(BASE, "meta"), KEEP * 2)):
+        for e in os.scandir(d) if os.path.isdir(d) else ():
+            try:
+                if now - e.stat().st_mtime > keep:
+                    os.unlink(e.path)
+            except OSError:
+                pass
+
+# ---- jobs that have ended. Docker answers slowly when it holds hundreds of containers, so an ended one leaves it: what `ls`
+# and `wait` tell goes into ENDED/<id>.json, its log into <id>.log.gz, and the container is removed GRACE later.
+
+def ended_path(rid, suffix=".json"):
+    return os.path.join(ENDED, rid + suffix)
+
+def has_ended(c):
+    st = c.get("State") or {}
+    if st.get("Status") == "created":       # docker run did not come to start it
+        return time.time() - (parse_iso_ts(c.get("Created")) or time.time()) > 600
+    return not st.get("Running") and st.get("Status") in ("exited", "dead")
+
+def archive(c):
+    """Writes an ended container down, once; the log first, so that a .json says that all is there."""
+    rid = ((c.get("Config") or {}).get("Labels") or {}).get("cf.id") or c["Name"].lstrip("/").removeprefix("cf-")
+    if os.path.exists(ended_path(rid)):
+        return rid
+    os.makedirs(ENDED, mode=0o700, exist_ok=True)
+    d = summarize_container(c, 40)
+    if d.pop("running", None):
+        d.update(code=125, reason="exit", note="容器没有启动", end=d["start"], secs=0, tail=[])
+    tmp = ended_path(rid, f".{os.getpid()}.{threading.get_ident()}.tmp")
+    p = DOCKER(["logs", c["Id"]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, popen=True)
+    try:
+        with gzip.open(tmp, "wb", compresslevel=3) as f:
+            shutil.copyfileobj(p.stdout, f, 1 << 20)
+        if p.wait(timeout=60):
+            raise OSError(f"docker logs {rid}: {p.returncode}")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, ended_path(rid, ".log.gz"))
+    finally:
+        if p.poll() is None:
+            p.kill()
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    d["log"] = ended_path(rid, ".log.gz")
+    jdump(ended_path(rid), d, mode=0o600)
+    for s in (".json", ".log.gz"):          # its time is the job's end: by it they are sorted and expire
+        os.utime(ended_path(rid, s), (d["end"], d["end"]))
+    return rid
+
+def op_sweep():
+    """Writes the ended containers of ours down and removes those that ended GRACE ago, at most n, oldest first. Never one that
+    runs (docker rm without -f refuses it), nor one without our label, nor one whose log is not saved."""
+    n, begin, saved, gone = int(REQ.get("n") or 20), time.time(), 0, 0
+    os.makedirs(ENDED, mode=0o700, exist_ok=True)
+    with open(os.path.join(ENDED, ".lock"), "w") as lock:
         try:
-            if now - os.stat(mp).st_mtime > KEEP * 2:
-                os.unlink(mp)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            pass
+            print("another sweep is at it")
+            return
+        ids = [x for s in ("exited", "dead", "created") for x in
+               dkr(["ps", "-aq", "--no-trunc", "--filter", "label=curryflow=1", "--filter", f"status={s}"]).stdout.split()[::-1]]
+        for cid in ids[:n]:
+            if time.time() - begin > int(REQ.get("seconds") or 40):
+                break
+            try:
+                r = dkr(["inspect", cid])
+                c = json.loads(r.stdout)[0] if r.returncode == 0 else {}
+                if not c or not has_ended(c) or ((c.get("Config") or {}).get("Labels") or {}).get("curryflow") != "1":
+                    continue
+                rid = archive(c)
+                saved += 1
+                if time.time() - os.stat(ended_path(rid)).st_mtime > GRACE:
+                    gone += dkr(["rm", "-v", cid]).returncode == 0       # -v: the volumes an image declares
+            except (OSError, ValueError, subprocess.SubprocessError) as e:      # it stays, and the next sweep tries again
+                print(f"{cid[:12]}: {str(e)[:200]}")
+        sweep_old()
+        print(f"{len(ids)} ended containers, {saved} looked at, {gone} removed, {time.time() - begin:.1f} s")
 
 def nc_proxies():
     """Whether this host's nc speaks to an HTTP proxy (OpenBSD's does; without it the host's own ssh goes direct)."""
@@ -586,8 +656,9 @@ def op_start():
 
     with open(lock_path, "w") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
-        sweep_old()
-        running_ctrs = [] if NATIVE else inspect_all_cf(include_exited=False)
+        if NATIVE:
+            sweep_old()
+        running_ctrs = [] if NATIVE else ps_cf()
         resvs = active_reservations() + (native_running() if NATIVE else [])
 
         used_cpus = set()
@@ -793,7 +864,15 @@ def op_start():
 
         with open(lock_path, "w") as lf:
             fcntl.flock(lf, fcntl.LOCK_EX)
-            dkr(run_args, check=True, timeout=120)
+            try:
+                dkr(run_args, check=True, timeout=120)
+            except subprocess.TimeoutExpired:       # docker is slow, and may have started it all the same
+                for _ in range(20):
+                    if state_of(rid):
+                        break
+                    time.sleep(5)
+                else:
+                    die(f"docker 两分钟内没有答复，容器 cf-{rid} 也没有出现", 99)
             try:
                 os.unlink(resv_path)
             except OSError:
@@ -867,14 +946,51 @@ def summarize_container(c, tail_n=40):
 def read_alerts(machine):
     return (jload(os.path.join(BASE, "exec", machine, "alerts.json")) or {}).get("alerts") or []
 
-def find_one(rid):
-    r = dkr(["inspect", f"cf-{rid}"])
-    if r.returncode != 0:
-        die(f"这台机器上没有作业容器 cf-{rid}", 1)
-    arr = json.loads(r.stdout or "[]")
-    if not arr:
-        die(f"这台机器上没有作业容器 cf-{rid}", 1)
-    return arr[0]
+def state_of(rid):
+    """The container of a job; False when docker says that there is none; None when docker did not answer, which says nothing."""
+    try:
+        r = dkr(["ps", "-a", "--filter", f"name=^/?cf-{rid}$", "--format", "{{.State}}"])
+        if r.returncode:
+            return None
+        if not r.stdout.strip():
+            return False
+        if r.stdout.split()[0] in ("running", "paused", "restarting"):      # no inspect: it waits when the container starts or stops
+            return {"State": {"Running": True, "Status": "running"}}
+        r = dkr(["inspect", f"cf-{rid}"])
+    except subprocess.TimeoutExpired:
+        return None
+    if r.returncode == 0:
+        found = json.loads(r.stdout or "[]")
+        return found[0] if found else False
+    return False if "no such" in (r.stderr or "").lower() else None
+
+def result_of(rid, tail=40):
+    """What an ended job came to: from its file, else from its container. None while it runs or docker does not answer."""
+    d = jload(ended_path(rid))
+    if d:
+        return d
+    c = state_of(rid)
+    if c is False:
+        d = jload(ended_path(rid))          # it was written down and removed in between
+        if not d:
+            die(f"这台机器上没有作业 {rid}（结束的作业留 7 天）", 1)
+        return d
+    if c is None or not has_ended(c):
+        return None
+    try:
+        return summarize_container(c, tail)
+    except subprocess.TimeoutExpired:
+        return None
+
+def tell_end(d):
+    print("CF-END " + json.dumps(d, ensure_ascii=False), flush=True)
+    try:
+        if not os.path.exists(ended_path(d["id"])):
+            c = state_of(d["id"])
+            if c and has_ended(c):
+                archive(c)
+    except (OSError, subprocess.SubprocessError):
+        pass                                # the next sweep does it
 
 def op_wait():
     rid, machine = REQ["id"], REQ["machine"]
@@ -885,45 +1001,65 @@ def op_wait():
             if key not in seen:
                 seen.add(key)
                 print("CF-ALERT " + json.dumps(al, ensure_ascii=False), flush=True)
-        c = find_one(rid)
-        st = c.get("State") or {}
-        if not st.get("Running") and st.get("Status") != "created":
-            print("CF-END " + json.dumps(summarize_container(c, 40), ensure_ascii=False), flush=True)
-            return
+        try:
+            d = result_of(rid)
+        except SystemExit as e:
+            if e.code != 99:                # 99: docker does not answer; the job goes on, and so does the waiting
+                raise
+            time.sleep(27)
+            d = None
+        if d:
+            return tell_end(d)
         time.sleep(3)
 
 def op_cancel():
     rid = REQ["id"]
-    meta_path = os.path.join(BASE, "meta", f"{rid}.json")
-    meta = jload(meta_path) or {"id": rid}
-    meta["cancelled"] = True
-    jdump(meta_path, meta, mode=0o600)
-    c = find_one(rid)
-    if (c.get("State") or {}).get("Running"):
-        dkr(["stop", "-t", "3", f"cf-{rid}"], timeout=25)
-        dkr(["kill", f"cf-{rid}"], timeout=10)
-    c = find_one(rid)
-    print("CF-END " + json.dumps(summarize_container(c, 40), ensure_ascii=False), flush=True)
+    d = result_of(rid)
+    if not d:
+        meta_path = os.path.join(BASE, "meta", f"{rid}.json")
+        meta = jload(meta_path) or {"id": rid}
+        meta["cancelled"] = True
+        jdump(meta_path, meta, mode=0o600)
+        for args, limit in ((["stop", "-t", "3", f"cf-{rid}"], 25), (["kill", f"cf-{rid}"], 10)):
+            try:
+                dkr(args, timeout=limit)
+            except subprocess.TimeoutExpired:
+                pass
+        while not d:
+            d = result_of(rid)
+            if not d:
+                time.sleep(2)
+    tell_end(d)
 
 def op_log():
     rid, n = REQ["id"], int(REQ.get("n") or 100)
-    find_one(rid)
+    if os.path.exists(ended_path(rid)):
+        with gzip.open(ended_path(rid, ".log.gz"), "rb") as f:
+            sys.stdout.buffer.writelines(collections.deque(f, maxlen=n))
+        return
+    if state_of(rid) is False and not os.path.exists(ended_path(rid)):
+        die(f"这台机器上没有作业 {rid}（结束的作业留 7 天）", 1)
     r = dkr(["logs", "--tail", str(n), f"cf-{rid}"], capture=False, timeout=60)
     sys.exit(r.returncode)
 
 def op_ls():
+    """What runs, and the newest 300 that ended: from their files, and from docker those not written down yet."""
     machine = REQ["machine"]
-    ctrs = inspect_all_cf(include_exited=True)
-    # 每个容器的最后几行要问一次 docker：结束了的有几百个，只问在跑的和最近结束的 60 个。
-    ended = sorted((c for c in ctrs if not (c.get("State") or {}).get("Running")), key=lambda c: c.get("Created") or "", reverse=True)
-    old = {c["Id"] for c in ended[60:]}
+    files = sorted((e for e in os.scandir(ENDED) if e.name.endswith(".json")), key=lambda e: -e.stat().st_mtime)[:300] if os.path.isdir(ENDED) else []
+    known = {e.name[:-5]: jload(e.path) for e in files}
+    names = [x for s in ("exited", "dead") for x in
+             dkr(["ps", "-a", "--filter", "label=curryflow=1", "--filter", f"status={s}", "--format", "{{.Names}}"]).stdout.split()]
+    fresh = [x for x in names if not os.path.exists(ended_path(x.removeprefix("cf-")))][:60]
+    ctrs = ps_cf()
+    if fresh:
+        ctrs += json.loads(dkr(["inspect", *fresh]).stdout or "[]")
     def one(c):
-        d = summarize_container(c, tail_n=0 if c["Id"] in old else 5)
-        d.pop("tail", None)
-        d["cmd"] = d["cmd"][:400]       # 整个脚本常有几十 KB，几百个作业就是十几 MB
-        return d
+        return summarize_container(c, tail_n=5)
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        jobs = list(pool.map(one, ctrs))
+        jobs = list(pool.map(one, ctrs)) + [d for d in known.values() if d]
+    for d in jobs:
+        d.pop("tail", None)
+        d["cmd"] = d["cmd"][:400]           # 整个脚本常有几十 KB，几百个作业就是十几 MB
     jobs.sort(key=lambda x: x.get("id") or "", reverse=True)
     print(json.dumps({"machine": machine, "jobs": jobs, "alerts": read_alerts(machine)}, ensure_ascii=False))
 
@@ -1244,7 +1380,7 @@ if (REQ.get("mconf") or {}).get("colab") or NATIVE:
     {"mirror": op_mirror, "start": op_start if NATIVE else colab_op_start, "wait": job_op_wait,
      "cancel": job_op_cancel, "log": job_op_log, "ls": job_op_ls}[REQ["op"]]()
 else:
-    {"mirror": op_mirror, "start": op_start, "wait": op_wait, "cancel": op_cancel, "log": op_log, "ls": op_ls}[REQ["op"]]()
+    {"mirror": op_mirror, "start": op_start, "wait": op_wait, "cancel": op_cancel, "log": op_log, "ls": op_ls, "sweep": op_sweep}[REQ["op"]]()
 '''
 
 
@@ -1586,6 +1722,13 @@ def cut(text, n):
     return text if len(text) <= n else text[:n - 1] + "…"
 
 
+def cmd_sweep(a):
+    if machine_conf(a.machine).get("runtime") != "docker":
+        return 0
+    code, _ = remote_call(a.machine, {"op": "sweep", "n": a.n, "seconds": a.seconds, "mconf": machine_conf(a.machine)}, capture=False, timeout=a.seconds + 90)
+    return code
+
+
 def cmd_ls(a):
     machines = a.machine or pool_machines()
     res = listing(machines)
@@ -1653,6 +1796,10 @@ def main():
     lg = sub.add_parser("log")
     lg.add_argument("id")
     lg.add_argument("-n", type=int, default=100)
+    sw = sub.add_parser("sweep")            # the heartbeat calls it: ended containers become files
+    sw.add_argument("--machine", required=True)
+    sw.add_argument("-n", type=int, default=20)
+    sw.add_argument("--seconds", type=int, default=40)
     ls = sub.add_parser("ls")
     ls.add_argument("--machine", action="append")
     ls.add_argument("-n", type=int, default=10, help="列多少个最近结束的")
@@ -1660,7 +1807,7 @@ def main():
     a = ap.parse_args(argv)
     a.command = command
     return {"run": cmd_run, "wait": cmd_wait, "attach": cmd_wait, "cancel": cmd_cancel, "log": cmd_log,
-            "ls": cmd_ls}[a.cmd](a)
+            "ls": cmd_ls, "sweep": cmd_sweep}[a.cmd](a)
 
 
 CONF = json.load(open(os.path.join(ROOT, "machines.json")))

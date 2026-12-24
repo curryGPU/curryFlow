@@ -170,7 +170,7 @@ flow ls [--machine gpu-ws]            # 各机器在跑容器、最近结束作�
 - 容器内软件通过标准的 `sched_getaffinity` / `available_parallelism` 看到的只有分配给本容器的核集，软件自行决定线程池并发度，无需任何跨进程 IPC 或 Manager 守护进程。
 - 作业的环境：工作目录从机器 `work_root`（默认 `~/curryflow/slots/<槽位或 w0..wN>/<项目>`）选取当前未被在跑容器挂载的空闲工作树，checkout 到指定提交并保留 `.build/` 供增量构建；
   挂入共享依赖缓存 `$CF_DEPS_CACHE`、只读 `/opt/tools`、只读 `/opt/cf-ssh`（宿主机 `~/.ssh`）以及映射宿主机 `uid:gid` 的只读 `/etc/passwd`；
-  容器以 `timeout` 包裹作业命令，超时或 `flow cancel` 时由 Docker cgroup 彻底销毁整棵进程树。已退出的容器保留 7 天供 `flow ls` / `flow log` 查看后自动清理。
+  容器以 `timeout` 包裹作业命令，超时或 `flow cancel` 时由 Docker cgroup 彻底销毁整棵进程树。作业结束后，心跳把结论和日志写成 `~/curryflow/ended/<作业号>.json`、`.log.gz`，留 7 天，`flow ls` / `flow log` 读它们；容器半小时后删掉，docker 里不积容器（积到几百个时它答得很慢）。
 - `.build/` 里的东西归项目自己清：`ci/accept` 每个阶段开跑前清掉自己的 `.build/accept/<阶段>`，其余产物由项目的
   脚本和 `make clean` 负责，产物只许写在 `.build/` 里。`deps.json` 或镜像环境变了（记在 `.build/.cf-env.json`）或带 `--clean` 时整个清空；
   单个工作槽目录不超过 50 GiB，超了按 `.cf-env.json` 时间从旧到新删其他项目工作树的 `.build/`。

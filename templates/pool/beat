@@ -684,6 +684,9 @@ def main():
     conf, projects = pool["machines"].get(a.machine), pool.get("projects") or {}
     if conf is None:
         raise SystemExit(f"machines.json has no machine {a.machine}")
+    if conf.get("runtime") == "docker" and not a.print:       # ended containers become files, a few a minute, beside this heartbeat
+        subprocess.Popen([sys.executable, os.path.join(ROOT, "flow"), "sweep", "--machine", a.machine, "-n", "20", "--seconds", "40"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     beat = collect(a.machine, conf)
     if home_paths(projects, a.machine):
         beat["homes"] = homes(projects, a.machine)
