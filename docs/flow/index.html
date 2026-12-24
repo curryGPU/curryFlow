@@ -59,12 +59,12 @@ code { font-family: var(--mono); font-size: 12px; }
 </section>
 
 <section class="sec" id="docker">
-  <h2>无 Executor 纯 Docker 拓扑调度 <small>Linux · macOS VZ · Colab 统一生命周期</small></h2>
+  <h2>无 Executor 拓扑调度 <small>Linux 用 Docker，Mac 和 Colab 直接跑，命令相同</small></h2>
   <div class="wall">
     <div class="card wide" id="flow-arch-dg" data-c="flow-arch-dg">
-      <h3>flow → SSH flock 拓扑分配 → 每次作业独立容器</h3>
-      <p class="say">所有隔离、日志、超时与整棵进程树清理全部收归内核 cgroup v2 与原生 Docker CLI，不再维护常驻共享容器或自定义 subreaper。</p>
-      <svg class="dg" viewBox="0 0 900 280" role="img" aria-label="curryFlow 纯 Docker 调度流转图">
+      <h3>flow → SSH flock 拓扑分配 → 每次作业独立运行</h3>
+      <p class="say">Linux 上的隔离、日志、超时与整棵进程树清理全部收归内核 cgroup v2 与原生 Docker CLI，不再维护常驻共享容器。Mac 上由每个作业自己的看管进程做同样的事。</p>
+      <svg class="dg" viewBox="0 0 900 280" role="img" aria-label="curryFlow 调度流转图">
         <rect class="box hl" x="20" y="16" width="860" height="52" rx="8"/>
         <text class="t" x="38" y="38">发起端 flow（run / wait / log / cancel / ls）</text>
         <text class="s" x="38" y="56">解析 GitHub 提交或将本地 --here HEAD 直推目标机裸镜像 ~/curryflow/mirror/&lt;project&gt;.git</text>
@@ -79,9 +79,9 @@ code { font-family: var(--mono); font-size: 12px; }
         <text class="s" x="155" y="248" text-anchor="middle">--cpuset-cpus / --cpuset-mems / --gpus</text>
 
         <rect class="box hl" x="315" y="182" width="270" height="82" rx="8"/>
-        <text class="t" x="450" y="208" text-anchor="middle">macOS Colima VZ 节点</text>
-        <text class="s" x="450" y="228" text-anchor="middle">Virtualization.framework Linux VM</text>
-        <text class="s" x="450" y="248" text-anchor="middle">原生 linux/arm64 镜像与 --cpuset-cpus</text>
+        <text class="t" x="450" y="208" text-anchor="middle">Mac 节点</text>
+        <text class="s" x="450" y="228" text-anchor="middle">没有容器：看管进程直接跑，优先级低</text>
+        <text class="s" x="450" y="248" text-anchor="middle">内存或时间超限时结束作业的进程</text>
 
         <rect class="box off" x="610" y="182" width="270" height="82" rx="8"/>
         <text class="t" x="745" y="208" text-anchor="middle">Colab 临时容器节点</text>

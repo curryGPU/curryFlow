@@ -19,8 +19,8 @@ GitHub（唯一的代码仓库）
   ├─ 各项目仓库             main 和 wip/* 分支；合入只推 GitHub main
   └─ curryflow-machines     机器池配置仓库：machines.json 和下面这些脚本
 机器池（每台机器一份 ~/curryflow/machines）
-  ├─ beat                   每分钟采集负载、内存、换页、磁盘、GPU、在跑作业容器，算告警，写到 curryPlan 机
-  ├─ flow                   经 ssh + flock 按拓扑切核起独立 Docker 容器跑作业（run / ls / wait / log / cancel，无远端 executor）
+  ├─ beat                   每分钟采集负载、内存、换页、磁盘、GPU、在跑作业，算告警，写到 curryPlan 机
+  ├─ flow                   经 ssh + flock 分核和内存，起作业：Linux 上是独立 Docker 容器，Mac 上直接跑（run / ls / wait / log / cancel，无远端 executor）
   └─ pool-container/        标准容器镜像 curry-pool-24.04 与共享工具链构建脚本
 curryPlan 机                收心跳、出"机器"页，每分钟自动同步各项目 docs/*.html
 项目仓库（~/code/<项目>）
@@ -36,7 +36,7 @@ curryPlan 机                收心跳、出"机器"页，每分钟自动同步�
 沿用用户已为当前任务确认的验收判据、机器和槽位。缺少决定时一次问清，先做不依赖答复的工作。
 
 1. **探测机器并配进机器池。** 对新机器跑 `ssh <别名> python3 - --probe < templates/pool/beat`，读输出的 JSON（NUMA 节点、L3 域、内存、GPU、磁盘、Docker 容器）：
-   - Linux 机器与 macOS（Colima VZ）机器统一构建 `curry-pool-24.04` 镜像，在 `machines.json` 中登记授权池 `pool`（`cpus`、`mem`、`gpus`）与可选 `slots` 预设；共享机标 `"shared": true`，只占获准的核集与内存份额。
+   - Linux 机器构建 `curry-pool-24.04` 镜像；Mac 不装 Docker 和虚拟机，标 `"runtime": "native"`（见"Mac：直接跑，没有容器"）。都在 `machines.json` 中登记授权池 `pool`（`cpus`、`mem`、`gpus`）与可选 `slots` 预设；共享机标 `"shared": true`，只占获准的核集与内存份额。
    - 在 machines 仓库的 `machines.json` 里登记机器与项目（`projects.<项目>.repo` 是 GitHub 地址），推 GitHub。
 2. **定验收。** 列出阶段名称、命令和判据，按改动文件的风险分级（`TIERS`）填进 `ci/accept`。
    - **共享机资源铁律**：验收和构建脚本取 CPU 和内存时，用槽位注入的 `$CF_CPUS`、`$CF_THREADS`、`$CF_MEM_GB`，或读进程自己的 `os.sched_getaffinity(0)` 与当前 cgroup 的 `memory.max`；**严禁读整机的 `/proc/meminfo` 或全局 cpuset**。
@@ -146,9 +146,9 @@ ci release                      # 停掉它自己开的、没有作业的 Colab 
 - 场地带 `carry_mb` 的机器只接文件已经在它缓存里的作业（缺的由它自己后台下载），免得大文件从发起机中转。
 - 阶段要能切片（`shards`），`ci/stage.sh` 得认环境变量 `CI_SHARD=i/n`：`ctest ... ${CI_SHARD:+-I ${CI_SHARD%/*},,${CI_SHARD#*/}}`。
 
-## 机器池（纯 Docker 授权池调度，无远端 executor）
+## 机器池（授权池调度，无远端 executor）
 
-整机只做 Docker 容器级资源隔离与调度，执行归各软件自身管理；远端机器不需要部署 `executor` 脚本，宿主机 `dockerd` 本身就是唯一执行底座。flow 在 `~/curryflow/machines` 里运行：
+Linux 机器上，整机只做 Docker 容器级资源隔离与调度，执行归各软件自身管理；远端机器不需要部署 `executor` 脚本，宿主机 `dockerd` 本身就是唯一执行底座。flow 在 `~/curryflow/machines` 里运行：
 
 ```sh
 # 按预设槽位（或直接 --threads 16 --mem 64GiB 从授权核池动态切分 NUMA/CCD 核集）起独立容器跑作业
@@ -178,15 +178,38 @@ flow ls [--machine gpu-ws]            # 各机器在跑容器、最近结束作�
   心跳（机器页标红）和本机 `~/curryflow/exec/<机器>/alerts.json`；`flow run` / `flow wait` 等作业时这台机器出告警会立刻打印。
   只上报，不结束作业。
 
+### Mac：直接跑，没有容器
+
+标了 `"runtime": "native"` 的机器上，`flow run` 起一个脱离 ssh 的看管进程，由它在槽位的工作树里跑命令；`ls`、`log`、`wait`、`cancel`、
+分核和内存、超时、机器页都照旧。
+
+```sh
+flow run --machine <mac> --threads 7 --mem 16GiB --project <项目> --here -- ci/accept --stage build
+prefix toolkit main --machine <mac>       # macOS arm64 的前缀（键里有 darwin），不和 Linux 的混
+```
+
+| | Mac 上 |
+|---|---|
+| 要发布或测 macOS 版 | 在这里编、在这里测 |
+| 跑不了 | NVIDIA 的 nvcc（没有 macOS 版）、NCCL、`deps.json` 里 `"on": "linux"` 的一切、Linux 的构建和发布件、`--image`、`--gpu`、`--platform`、`--isolated` |
+| 核 | macOS 不能钉核：线程数只记账，作业自己按 `$CF_THREADS` 开。flow 按它设好 `CARGO_BUILD_JOBS`、`RAYON_NUM_THREADS`、`OMP_NUM_THREADS`、`CURRYGPU_FUNCTIONAL_THREADS`；`make`、`ctest` 缺省一次一个，`ci/accept` 的阶段会给 `-j $CF_THREADS`；toolkit 的 `ptxas` 不认任何变量，每个进程最多开 8 个线程，会超出。优先级调低（`taskpolicy -c utility`、`nice 10`），坐在机器前的人优先 |
+| 内存 | 每半秒看一次作业全部进程，超过上限就结束，退出码 137；内存涨得极快时会先超出一点 |
+| 结束 | 作业起的进程一起结束，自己另开会话的也算（ctest 的每个测试都是）；只有另开会话、又立刻脱离父进程的系统自带命令认不出来 |
+| 环境 | `machines.json` 的 `env`、`CF_*`、真实的 `HOME`；不给 GitHub token，要 token 才能下的依赖（`gh:` 来源）从已有的机器拷进 `~/deps/cache`，文件名就是 sha256。没有隔离：作业能读这个用户的文件，外人的代码不要放上来 |
+| 编译器 | 项目用 `tools/provision` 自带钉住版本的 Rust；机器上要有 Xcode 的 clang、Homebrew 的 cmake 和 python3 |
+| 记录 | `~/curryflow/exec/<机器>/jobs/<作业号>/`：`meta.json`、`log`（最多 256 MiB）、`now.json`（现在用多少）、`exit.json`；留 7 天 |
+
+给人用的 Mac 只登记一部分：`pool` 写最多给作业的线程和内存，`default_threads`、`default_mem` 写一半，不带参数时两个作业能同时跑。
+
 machines 仓库（GitHub `curryflow-machines`，每台机器 clone 到 `~/curryflow/machines`）：
 
-- `machines.json`：`page`（收心跳的 curryPlan 机，`user@host`）；每台 Linux Docker 机器的 `host`、`pool`（授权 `cpus`、`mem`、`gpus`、`image`、`work_root`）、可选预设 `slots`、要报告的挂载点 `disks`、依赖缓存 `deps_cache`、环境变量 `env`、`ssh`；`projects` 是项目名到 `repo`（GitHub 地址）和 `home`（主目录）的表。
+- `machines.json`：`page`（收心跳的 curryPlan 机，`user@host`）；每台机器的 `runtime`（`docker` 或 `native`）、 `host`、`pool`（授权 `cpus`、`mem`、`gpus`、`image`、`work_root`）、可选预设 `slots`、要报告的挂载点 `disks`、依赖缓存 `deps_cache`、环境变量 `env`、`ssh`；`projects` 是项目名到 `repo`（GitHub 地址）和 `home`（主目录）的表。
 - `beat`、`status`、`flow`、`mac-agents`、`pool-container/` 从本仓库 `templates/pool/` 同步。
 - Linux 每台机器一行 cron：
   ```
   * * * * * cd ~/curryflow/machines && flock -n .git/beat.lock timeout 55 python3 beat --machine <名> >/dev/null 2>&1  # curryFlow 机器心跳
   ```
-  Mac 监控节点上是 `./mac-agents install <名>`（仅安装 `com.curryflow.beat` LaunchDaemon 上报心跳）。
+  Mac 上是 `./mac-agents install <名>`（仅安装 `com.curryflow.beat` LaunchDaemon 上报心跳）。
 - beat 每 10 分钟 `git pull` 这个 clone，并把本机登记了 `home` 的项目从 GitHub 取 main、快进本地 main（有本地改动挡着、main
   上有自己的提交就不动）；结果在心跳的 `pull`、`homes` 里，机器页上落后或失败标红。
 - 心跳是 ssh 写到 curryPlan 机 `~/curryflow/hb/<机器>.json` 的 JSON（curryPlan 机自己也登记为一台不设槽位的机器 `curryplan`，

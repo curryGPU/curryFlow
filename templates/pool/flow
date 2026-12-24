@@ -716,6 +716,10 @@ def op_start():
                 val = "/opt/tools/bin:" + val
             env[ek] = val
 
+        if NATIVE:      # what takes every core of the machine unless told; make and ctest take one, and scripts give them CF_THREADS
+            for v in ("CARGO_BUILD_JOBS", "RAYON_NUM_THREADS", "OMP_NUM_THREADS", "CURRYGPU_FUNCTIONAL_THREADS"):
+                env.setdefault(v, env["CF_THREADS"])
+
         meta = {
             "id": rid, "machine": REQ["machine"], "slot": slot_label, "project": project,
             "commit": sha, "cmd": cmd_str, "who": REQ["who"], "start": start_ts,
@@ -1229,6 +1233,7 @@ def job_op_ls():
             if os.path.isfile(os.path.join(jd, "meta.json")):
                 d = job_summarize(jd, 5)
                 d.pop("tail", None)
+                d["cmd"] = d["cmd"][:400]
                 jobs.append(d)
     jobs.sort(key=lambda x: x.get("id") or "", reverse=True)
     print(json.dumps({"machine": REQ["machine"], "jobs": jobs, "alerts": read_alerts(REQ["machine"])}, ensure_ascii=False))

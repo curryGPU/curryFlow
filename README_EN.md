@@ -30,6 +30,7 @@ Running heavy builds, RTL simulations, regression suites, and multi-agent develo
 - **Staged Acceptance & `.build/` Hygiene Gate (`ci/accept`)**: Every onboarded repository shares a staged acceptance harness that audits the working tree before and after every stage, failing immediately if any build or test artifact escapes `.build/`. Supports `--plan <files>` risk-tiered stage selection.
 - **Single-Source Engineering Docs & Dashboard (`curryPlan`)**: Repository-owned `docs/*.html` pages are statically validated (`tools/publish-docs --check`) and synced automatically to a lightweight static web shell (`site/`) with inline review comments, Web Push notifications (RFC 8291/8292), and optional read-only code Q&A bridges.
 - **Agent-Native Workflow Specification (`SKILL.md`)**: Ready-to-link skill specification defining coordinator boundaries (local coding agents read/edit a single worktree while all heavy builds/sims/tests run in isolated remote containers).
+- **Native Jobs on Macs (`"runtime": "native"`)**: No Docker and no virtual machine on a Mac. `flow` keeps the same commands and the same ledger of threads and memory, and runs the command directly in the slot's work tree at low priority. A supervisor that does not depend on the SSH connection ends everything the job started at its timeout or above its memory. What exists only on Linux (NVIDIA's nvcc, other images, GPUs, `--isolated`) is not available there.
 
 ---
 
@@ -63,10 +64,10 @@ Running heavy builds, RTL simulations, regression suites, and multi-agent develo
 
 | Component | Path | Highlights |
 | :--- | :--- | :--- |
-| **Topology Scheduler** | [`templates/pool/flow`](templates/pool/flow) | Pure-Docker remote job runner (`run` / `wait` / `log` / `cancel` / `ls`) with `--here` local diff sync, `--no-wait` detached execution, `--slot` presets, and dynamic `--threads`/`--mem`/`--gpu` |
+| **Topology Scheduler** | [`templates/pool/flow`](templates/pool/flow) | Remote job runner: a Docker container per job on Linux, a plain process on a Mac (`run` / `wait` / `log` / `cancel` / `ls`) with `--here` local diff sync, `--no-wait` detached execution, `--slot` presets, and dynamic `--threads`/`--mem`/`--gpu` |
 | **Heartbeat & Topology Probe** | [`templates/pool/beat`](templates/pool/beat) | Per-minute host telemetry, swap/memory/disk alerts, container inventory, and `beat --probe` topology discovery |
 | **Fleet Status Aggregator** | [`templates/pool/status`](templates/pool/status) | Merges host heartbeats into `status.json` for the fleet dashboard |
-| **macOS Heartbeat Agent** | [`templates/pool/mac-agents`](templates/pool/mac-agents) | Installs/manages `com.curryflow.beat` LaunchDaemon on macOS monitoring nodes |
+| **macOS Heartbeat Agent** | [`templates/pool/mac-agents`](templates/pool/mac-agents) | Installs/manages `com.curryflow.beat` LaunchDaemon on Macs |
 | **Standard Build Container** | [`templates/pool/container/`](templates/pool/container/) | Unified Ubuntu 24.04 build/sim image (`Dockerfile`, `make-image.sh`, `make-tools.sh`, `bootstrap-colab.sh`) with read-only pinned `/opt/tools` |
 | **Staged Acceptance Template** | [`templates/ci/accept`](templates/ci/accept) | Project-level `ci/accept` skeleton enforcing `.build/` output isolation and `--plan` risk-based stage selection |
 | **Docs Validator & Publisher** | [`templates/project/publish-docs`](templates/project/publish-docs) & [`bin/planpub`](bin/planpub) | Validates `docs/pages.json`, HTML metadata, and relative links; syncs pages to `curryPlan` |

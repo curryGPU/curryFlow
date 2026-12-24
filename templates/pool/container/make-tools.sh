@@ -1,6 +1,6 @@
 #!/bin/bash
-# make-tools.sh [--deps-dir DIR] [--cpus SPEC] [--skip-verilator]: fills <deps>/tools on this machine (Linux or
-# macOS Docker/Colima), mounted read-only at /opt/tools inside each per-job curry-pool-24.04 container:
+# make-tools.sh [--deps-dir DIR] [--cpus SPEC] [--skip-verilator]: fills <deps>/tools on this Linux machine,
+# mounted read-only at /opt/tools inside each per-job curry-pool-24.04 container:
 #   rust-1.95          standalone Linux Rust toolchain (x86_64 or aarch64 matching container architecture)
 #   verilator-5.052    built inside curry-pool-24.04 against container glibc
 #   bin/               symlinks to current tool binaries
