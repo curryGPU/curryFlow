@@ -7,8 +7,8 @@ usage: ci serve            every minute: look at the mains, start what is due, c
        ci log JOB [-n N]   the log of a job's last run
 
 ci.json, beside machines.json, names the jobs: the repositories a job tests, its script (ci-jobs/), where it may run, and
-whether it is long. A job is due when one of its repositories has another commit than at its last run. Quick jobs go
-first; long ones take what is free. Each runs twice in the slot: `fetch` with the SSH key and the GitHub token, which
+whether it is long. A job is due when one of its repositories (of those in "after", if it has that) has another commit than
+at its last run. Quick jobs go first; long ones take what is free, those with the highest "first" before the others. Each runs twice in the slot: `fetch` with the SSH key and the GitHub token, which
 checks the repositories out and fills the machine's dependency cache, then the test without them.
 
 The commits are the team's own mains: a fetch runs their tools/provision with the keys, and a job writes the cache that
@@ -149,7 +149,8 @@ class CI:
             if os.path.exists(force):
                 os.unlink(force)
                 s["force"] = True
-            due = None not in commits.values() and (s.get("force") or commits != (s.get("last") or {}).get("commits"))
+            last = (s.get("last") or {}).get("commits") or {}
+            due = None not in commits.values() and (s.get("force") or any(commits[r] != last.get(r) for r in job.get("after", commits)))
             s["due"] = (s.get("due") or int(time.time())) if due and not s.get("phase") else None
 
     # -------- what runs
@@ -269,7 +270,7 @@ class CI:
 
     def place(self):
         due = [n for n, s in self.state["jobs"].items() if n in self.jobs and s.get("due") and s.get("wait", 0) <= time.time()]
-        for name in sorted(due, key=lambda n: (bool(self.jobs[n].get("long")), not self.jobs[n].get("first"), self.state["jobs"][n]["due"])):
+        for name in sorted(due, key=lambda n: (bool(self.jobs[n].get("long")), -int(self.jobs[n].get("first", 0)), self.state["jobs"][n]["due"])):
             spot = next(filter(None, (self.fits(name, p) for p in self.jobs[name]["on"])), None)
             if spot:
                 self.state["jobs"][name]["began"] = int(time.time())
