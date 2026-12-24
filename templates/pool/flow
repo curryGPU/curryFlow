@@ -996,6 +996,8 @@ def op_start():
             "-w", tree,
             "-v", f"{workdir}:{workdir}",
             "-v", f"{deps_cache}:{deps_cache}",
+            # What was built for all is for reading; only a job that builds it (--builds) writes there.
+            *(["-v", f"{builds}:{builds}:ro"] if os.path.isdir(builds := os.path.join(deps_cache, "ci/build")) and not REQ.get("builds") else []),
             "-v", f"{deps_tools}:/opt/tools:ro",
             *(["--network", spec.get("network") or "bridge", *hosts, *image_mounts(spec, other)] if other else [] if bare else
               ["-v", f"{os.path.expanduser('~/.ssh')}:{SSH_MOUNT}:ro"]),
@@ -1926,7 +1928,7 @@ def run_queued(a):
     t = {"id": f"q:{time.strftime('%m%d-%H%M%S')}-{os.urandom(2).hex()}", "at": now, "first": a.first or "", "machine": a.machine, "os": a.os,
          "trusted": a.trusted, "certain": a.certain, "keep": a.keep, "not": a.not_, "threads": threads, "mem": mem, "timeout": a.timeout, "project": a.project, "commit": sha, "local": mine, "cwd": os.getcwd(),
          "needs": a.needs or [], "options": [x for k in ("slot", "cpus", "gpu", "image", "platform") if getattr(a, k) for x in ("--" + k, str(getattr(a, k)))] +
-         [x for x, on in (("--isolated", a.isolated), ("--keys", a.keys), ("--clean", a.clean)) if on] + ["--timeout", str(a.timeout)],
+         [x for x, on in (("--isolated", a.isolated), ("--keys", a.keys), ("--builds", a.builds), ("--clean", a.clean)) if on] + ["--timeout", str(a.timeout)],
          "command": a.command, "who": who(), "state": "waiting", "runs": [], "note": ""}
     if not any((m.get("pool") or {}).get("job_threads", 1 << 20) >= threads and count_cpus((m.get("pool") or {}).get("cpus")) >= threads
                and bytes_of((m.get("pool") or {}).get("mem") or 0) >= bytes_of(mem) for m in (CONF["machines"][n] for n in allowed(t))):
@@ -2212,6 +2214,7 @@ def cmd_run(a):
         "clean": a.clean,
         "isolated": a.isolated,
         "keys": a.keys,
+        "builds": a.builds,
         "image": a.image,
         "certain": a.certain,
         "again": bool(a.ticket or not a.no_wait),       # somebody runs it again when it has to give its memory back
@@ -2384,6 +2387,7 @@ def main():
     r.add_argument("--timeout", type=int, default=14400, help="秒，默认 4 小时")
     r.add_argument("--clean", action="store_true", help="跑之前清空工作树的 .build/")
     r.add_argument("--isolated", action="store_true", help="ci 的作业：工作树另放一份，不给 SSH 钥匙、GitHub token 和代理")
+    r.add_argument("--builds", action="store_true", help="只给 ci 和 prefix：能写大家共用的 ci/build；别的作业里它是只读的")
     r.add_argument("--keys", action="store_true", help="同 --isolated 一起：这一步要取依赖，给钥匙、token 和代理")
     r.add_argument("--no-wait", action="store_true")
     for name in ("wait", "attach", "cancel"):
