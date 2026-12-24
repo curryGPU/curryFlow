@@ -241,7 +241,7 @@ svg.sp line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-s
   function ciRepo([name, r]) {
     const [cls, word] = { green: ["ok", "绿"], red: ["bad", "红"], none: ["no", "还没跑过"] }[r.state], list = (xs) => xs.map(([p, b, w]) => `<li>${esc(p)}：<span class="mono">${esc(b)}</span>${w ? `<span class="dim">，${esc(w)} 在管</span>` : ""}</li>`).join("");
     const parts = Object.entries(r.parts), fold = (key, title, body) => body ? `<details class="more" data-k="ci-${esc(name)}-${key}"><summary>${title}</summary>${body}</details>` : "";
-    return `<div class="run"><div class="what"><b>${esc(name)}</b><span class="st"><span class="${cls}">${word}</span>${r.busy ? '<span class="go">在跑</span>' : ""}</span><span class="r mono">${esc(r.commit)}</span></div>
+    return `<div class="run"><div class="what"><b>${esc(name)}</b><span class="st"><span class="${cls}">${word}${r.since ? " " + span(Date.now() / 1000 - r.since) : ""}</span>${r.busy ? '<span class="go">在跑</span>' : ""}</span><span class="r mono">${esc(r.commit)}</span></div>
       ${r.new.length ? `<ul class="new">${list(r.new)}</ul>` : ""}
       ${fold("known", `上次就有的失败 ${r.known.length} 个`, r.known.length && `<ul>${list(r.known)}</ul>`)}${fold("flaky", `时好时坏 ${r.flaky.length} 个`, r.flaky.length && `<ul>${list(r.flaky)}</ul>`)}
       ${fold("parts", "各阶段", parts.length && `<div class="st">${parts.map(([p, x]) => `<span class="${{ ok: "ok", fail: "bad", flaky: "flaky" }[x.state] || "no"}" title="${esc(x.job)}">${esc(p)} ${x.state === "skip" ? "不适用" : span(x.secs)}</span>`).join("")}</div>
@@ -253,11 +253,13 @@ svg.sp line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-s
     if (!c || !c.repos) return;
     const jobs = Object.entries(c.jobs), late = Date.now() / 1000 - c.at > 900;
     $("ci-line").innerHTML = `${jobs.filter(([, j]) => j.phase).length} 个作业在跑，${jobs.filter(([, j]) => j.due).length} 个在等${late ? ` · <span class="stale">停在 ${since(c.at)}</span>` : ""}`;
+    const g = ((c.jobs[c.round] || {}).green) || null, t = g && new Date(g.at * 1000);
+    const green = !c.round ? "" : `<p style="margin:0;font-size:13px">推送轮上次全绿：${g ? `<b>${t.getMonth() + 1}-${t.getDate()} ${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}</b>，${since(g.at)} <span class="dim mono">${Object.entries(g.commits).map(([r, x]) => `${esc(r)} ${esc(x.slice(0, 9))}`).join(" ")}</span>` : "还没有过"}</p>`;
     const notes = (c.notes || []).map((t) => `<p class="stale" style="margin:0;font-size:13px">${esc(t)}</p>`).join("");
     const errors = Object.entries(c.errors || {}).map(([k, e]) => `<p class="stale" style="margin:0;font-size:13px">${esc(k)}：${esc(e.text)}（${since(e.at)}起）</p>`).join("");
     const rows = jobs.map(([n, j]) => row([esc(n) + (j.long ? ' <span class="dim">长</span>' : ""), j.phase ? `${j.phase === "fetch" ? "取依赖" : "在跑"} ${span(Date.now() / 1000 - j.began)}，${esc(j.where)}` : j.due ? `等空位${j.why ? "：" + esc(j.why) : ""}` : '<span class="dim">没有新提交</span>',
       j.last ? `${span(j.last.secs)}，${esc(j.last.where)}，${since(j.last.at)}` : "-"])).join("");
-    $("ci").innerHTML = `${notes}${errors}<div class="card" data-c="ci-repos">${Object.entries(c.repos).map(ciRepo).join("")}</div>
+    $("ci").innerHTML = `${green}${notes}${errors}<div class="card" data-c="ci-repos">${Object.entries(c.repos).map(ciRepo).join("")}</div>
       <details class="more" data-k="ci-jobs"><summary>作业</summary><div class="card scroll"><table class="t">${head(["作业", "现在", "上次用时"])}${rows}</table></div></details>`;
   }
   function render(s) {

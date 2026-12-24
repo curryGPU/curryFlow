@@ -223,6 +223,11 @@ class CI:
         s.update(prev=s.get("last"), phase=None, lost=0, why=None, now=None, force=None, due=None,
                  last={"commits": s["commits"], "at": int(time.time()), "secs": secs, "where": "/".join(s["place"][:2]), "id": s.get("id"), "parts": parts})
         red = sorted(k for k, p in parts.items() if p["state"] == "fail")
+        if not red:
+            s["green"] = {"at": s["last"]["at"], "commits": s["commits"]}
+        since = self.state.setdefault("red", {})        # {repository: when the round ended that found it red}, until it is not
+        for r, v in self.view()["repos"].items():
+            since.setdefault(r, s["last"]["at"]) if v["state"] == "red" else since.pop(r, None)
         log.info("%s: %s in %s on %s", name, "red: " + ", ".join(red) if red else "green", span(secs), s["last"]["where"])
 
     # -------- what waits
@@ -304,11 +309,12 @@ class CI:
             last, prev = s.get("last") or {}, s.get("prev") or {}
             old = {(k, b) for k, p in (prev.get("parts") or {}).items() for b in (p["bad"] or ["fails"]) if p["state"] == "fail"}
             for part, p in (last.get("parts") or {}).items():
-                if part not in told or told[part][0] < last["at"]:      # jobs that share a part: the newest one tells
-                    told[part] = (last["at"], name, p, old)
+                began = last["at"] - last["secs"]
+                if part not in told or told[part][0] < began:       # jobs that share a part: the one with the newer commits tells
+                    told[part] = (began, name, p, old)
             jobs[name] = {"repos": job["repos"], "long": bool(job.get("long")), "phase": s.get("phase"), "began": s.get("began") if s.get("phase") else None,
                           "due": s.get("due"), "why": s.get("why"), "now": s.get("now"), "where": "/".join(s["place"][:2]) if s.get("phase") else None,
-                          "last": {k: last.get(k) for k in ("at", "secs", "where")} if last else None}
+                          "last": {k: last.get(k) for k in ("at", "secs", "where")} if last else None, "green": s.get("green")}
         who = self.conf.get("who", {})      # {what fails: who looks after it}
         for part, (_, name, p, old) in sorted(told.items()):
             r, part_name = repos.get(part.split("/")[0]), part.split("/")[1]
@@ -323,9 +329,11 @@ class CI:
         for r, v in repos.items():
             own = [j for j in jobs.values() if r in j["repos"]]
             v["busy"] = any(j["phase"] or j["due"] for j in own)
+            v["since"] = self.state.get("red", {}).get(r) if v["state"] == "red" else None
             if v["state"] == "green" and not v["parts"]:
                 v["state"] = "none"
-        return {"at": int(time.time()), "repos": repos, "jobs": jobs, "errors": self.state["errors"], "notes": self.conf.get("notes", [])}
+        return {"at": int(time.time()), "repos": repos, "jobs": jobs, "errors": self.state["errors"], "notes": self.conf.get("notes", []),
+                "round": self.conf.get("round")}        # the job whose last green run the page shows
 
     def publish(self):
         if self.conf.get("page") is False:
@@ -392,10 +400,13 @@ def status(ci, only):
     v = ci.view()
     for text in v["notes"]:
         print(f"note: {text}")
+    green = v["round"] and v["jobs"][v["round"]]["green"]
+    if green:
+        print(f"{v['round']}: last all green {span(time.time() - green['at'])} ago: " + " ".join(f"{r}={c[:9]}" for r, c in green["commits"].items()))
     for r, x in v["repos"].items():
         if only and r not in only:
             continue
-        print(f"{r:<10} {x['state']:<6} {x['commit']} {'(running)' if x['busy'] else ''}")
+        print(f"{r:<10} {x['state']:<6} {x['commit']} {'for ' + span(time.time() - x['since']) + ' ' if x['since'] else ''}{'(running)' if x['busy'] else ''}")
         for k in ("new", "known", "flaky"):
             if x[k]:
                 print(f"    {k}: " + ", ".join(f"{p}: {b}" + "".join(f" ({w})" for w in who) for p, b, *who in x[k]))
