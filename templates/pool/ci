@@ -307,6 +307,8 @@ class CI:
                 any(s.get("phase") and s["place"][:2] == [m, slot] for s in self.state["jobs"].values()):
             return None
         threads, mem = (int(size.split(":")[0]), size.split(":")[1]) if size else (c["threads"], c["mem"])
+        if c.get("owner") and self.jobs[name].get("long") and self.train.t.get("run"):      # those slots are the train's (make_way)
+            return None
         if c.get("owner"):
             return [m, slot, threads, mem] if c["owner"] in ("ci", self.jobs[name]["repos"][0]) else None
         ours = [s["place"] for s in self.state["jobs"].values() if s.get("phase") and s["place"][0] == m
@@ -321,6 +323,20 @@ class CI:
         keep = 0 if self.jobs[name].get("long") or self.jobs[name].get("of") == "train" else self.conf["keep_free"].get(m, 1)
         least = min((o for o in slots.values() if not o.get("owner")), key=lambda o: gib(o["mem"]))
         return [m, slot, threads, mem] if free >= keep * least["threads"] and left >= keep * gib(least["mem"]) else None
+
+    def make_way(self):
+        """A train goes first: a long job in a slot of ci ends when one begins, and starts again when none runs."""
+        for name, s in self.state["jobs"].items() if self.train.t.get("run") else ():
+            m, slot = s["place"][:2] if s.get("phase") and s.get("id") and self.jobs.get(name, {}).get("long") else (None, None)
+            if not m or not self.pool["machines"][m]["slots"].get(slot, {}).get("owner"):
+                continue
+            code, _, err = flow("cancel", f"{m}:{s['id']}")
+            if code:
+                log.warning("%s does not make way for the train: %s", name, err)
+                continue
+            log.info("%s makes way for the train", name)
+            self.seen[m] = [j for j in self.seen.get(m, []) if j["id"] != s["id"]]
+            s.update(phase=None, now=None, force=True, due=int(time.time()), why="made way for a train")
 
     def leaves_room(self, name, machine, threads):
         """Outside the slots of ci the long queue has one job at a time in the whole pool, and only while 32 threads stay
@@ -437,6 +453,7 @@ class CI:
         except (OSError, subprocess.SubprocessError, ValueError) as e:
             self.trouble("the train", str(e)[:300])
         self.look_at_jobs()             # what the train has just asked for
+        self.make_way()
         self.place()
         self.clean()
         self.save()
