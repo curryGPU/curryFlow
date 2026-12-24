@@ -101,9 +101,9 @@ code { font-family: var(--mono); font-size: 12px; }
         <tr><th>命令</th><th>参数示例</th><th>底层动作与保障</th></tr>
         <tr><td><code>flow run</code></td><td><code>--machine &lt;M&gt; --threads 16 --mem 64GiB --project &lt;P&gt; --here -- &lt;CMD&gt;</code></td><td><code>flock</code> 下按拓扑切核、检出空闲工作树、挂载只读 <code>/etc/passwd</code> 与 <code>/opt/tools</code>，以 <code>timeout</code> 启动后台容器</td></tr>
         <tr><td><code>flow wait</code></td><td><code>&lt;M&gt;:&lt;ID&gt;</code></td><td>流式推送该机内存/换页告警，轮询容器退出码与 OOM 状态；SSH 断开自动重连，不影响远端容器</td></tr>
-        <tr><td><code>flow log</code></td><td><code>&lt;M&gt;:&lt;ID&gt; -n 200</code></td><td>直连 <code>docker logs --tail</code>（单容器日志上限 256 MiB 自动轮转）</td></tr>
+        <tr><td><code>flow log</code></td><td><code>&lt;M&gt;:&lt;ID&gt; -n 200</code></td><td>在跑的直连 <code>docker logs --tail</code>（上限 256 MiB），结束的读 <code>~/curryflow/ended/&lt;ID&gt;.log.gz</code></td></tr>
         <tr><td><code>flow cancel</code></td><td><code>&lt;M&gt;:&lt;ID&gt;</code></td><td>标记取消并执行 <code>docker stop</code> / <code>docker kill</code>，内核 cgroup 原子回收全部子孙进程</td></tr>
-        <tr><td><code>flow ls</code></td><td><code>[--machine &lt;M&gt;] [--json]</code></td><td>并发读取各机 <code>label=curryflow=1</code> 容器（已退出容器保留 7 天备查后自动回收）</td></tr>
+        <tr><td><code>flow ls</code></td><td><code>[--machine &lt;M&gt;] [--json]</code></td><td>并发读取各机在跑的 <code>label=curryflow=1</code> 容器和最近结束的 300 个作业（结论和日志存成文件，留 7 天；容器在结束半小时后删掉）</td></tr>
       </table>
     </div>
   </div>
