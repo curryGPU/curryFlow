@@ -190,7 +190,12 @@ class CI:
             self.trouble(m, None if m in self.seen else "does not answer")
         for name, s in mine.items():
             if s["place"][0] not in self.seen:
+                s["away"] = s.get("away") or int(time.time())
+                if self.pool["machines"][s["place"][0]].get("caution") and time.time() - s["away"] > 600:       # such a one may not come back
+                    s["away"] = None
+                    self.back(name, f"{s['place'][0]} has not answered for ten minutes")
                 continue            # its container goes on without us
+            s["away"] = None
             j = next((x for x in self.seen[s["place"][0]] if x["who"] == s["tag"]), None)
             if j is None:                   # three times in a row: one look may have missed it
                 s["absent"] = s.get("absent", 0) + 1
@@ -231,6 +236,8 @@ class CI:
         s = self.state["jobs"][name]
         log.warning("%s: %s", name, clean(why))
         s["lost"] = s.get("lost", 0) + 1
+        if self.pool["machines"].get(s["place"][0], {}).get("caution"):
+            s["elsewhere"] = True
         if s["lost"] >= 5:
             self.finish(name, {}, [], f"did not run: {clean(why)}")
         else:
@@ -238,6 +245,11 @@ class CI:
 
     def finish(self, name, parts, rest, note):
         s, first = self.state["jobs"][name], self.jobs.get(name, {}).get("repos", ["?"])[0]
+        if self.pool["machines"].get(s["place"][0], {}).get("caution") and (note or any(p["state"] == "fail" for p in parts.values())):
+            log.info("%s: red on %s, which counts only when it is so elsewhere: %s", name, s["place"][0], note or ", ".join(k for k, p in parts.items() if p["state"] == "fail"))
+            s.update(phase=None, lost=0, now=None, elsewhere=True, force=True, due=int(time.time()), why=f"red on {s['place'][0]}, again elsewhere")
+            return
+        s["elsewhere"] = None
         if note:                    # what the script did not come to
             parts[f"{first}/{name}"] = {"state": "fail", "secs": 0, "bad": [note], "flaky": [], "tail": rest}
         secs = int(time.time()) - s["began"]
@@ -256,6 +268,8 @@ class CI:
     def fits(self, name, place):
         """[machine, slot, threads, mem] when the job can start at PLACE ("machine/slot[:threads:mem]") now. Of the slots that
         are nobody's, keep_free of the machine stay free for work by hand."""
+        if self.state["jobs"][name].get("elsewhere") and self.pool["machines"][place.split("/")[0]].get("caution"):
+            return None
         if self.held(name):
             return None
         where, _, size = place.partition(":")
