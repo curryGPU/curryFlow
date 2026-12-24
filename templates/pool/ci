@@ -15,7 +15,7 @@ The commits are the team's own mains: a fetch runs their tools/provision with th
 work by hand uses. Do not point this at branches or pull requests of outsiders.
 
 A script reports with lines of its log (ci-jobs/lib.sh writes them):
-  CI REPO/STAGE ok|fail|flaky|skip SECONDS      CI-BAD REPO/STAGE NAME      CI-FLAKY REPO/STAGE NAME
+  CI REPO/STAGE ok|fail|flaky|skip|open SECONDS      CI-BAD REPO/STAGE NAME      CI-FLAKY REPO/STAGE NAME
   CI-WITH REPO/STAGE PEER=COMMIT...             what of the other repositories the stage ran with
 """
 import argparse
@@ -419,6 +419,9 @@ def status(ci, only):
     for r, x in v["repos"].items():
         if only and r not in only:
             continue
+        for p, y in x["parts"].items():
+            if y["state"] == "open":
+                print(f"{r + '/' + p}: " + ", ".join(y["with"] or []))
         print(f"{r:<10} {x['state']:<6} {x['commit']} {'for ' + span(time.time() - x['since']) + ' ' if x['since'] else ''}{'(running)' if x['busy'] else ''}")
         for k in ("new", "known", "flaky"):
             if x[k]:
