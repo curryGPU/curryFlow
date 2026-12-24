@@ -2109,7 +2109,7 @@ def cmd_run(a):
         return run_queued(a)
     m = machine_conf(a.machine)
     hold = jload(os.path.join(QUEUE, "hold"))
-    if hold and hold["machine"] == a.machine and time.time() < hold["until"] and hold["ticket"] != a.ticket:
+    if hold and hold["machine"] == a.machine and time.time() < hold["until"] and not a.ticket:        # the queue's own jobs have been weighed against it
         die(f"{a.machine} 正在给排在最前面的 {hold['ticket']} 腾地方（{hold['what']}）；加 --queue 排队，或不写 --machine")
     if not is_pool_machine(a.machine, m, include_inactive_colab=True):
         die(f"{a.machine} 不是可调度机器池节点（可选：{'、'.join(pool_machines(True))}）")
