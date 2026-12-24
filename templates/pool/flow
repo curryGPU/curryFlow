@@ -52,7 +52,7 @@ ROOT = os.path.dirname(os.path.realpath(__file__))
 SHA = re.compile(r"[0-9a-f]{40}")
 TIMEOUT_MAX = 86400
 RETRY = 15
-VERDICT = {"exit": "结束", "timeout": "超时", "cancelled": "已取消", "error": "没跑起来", "lost": "丢了"}
+VERDICT = {"exit": "结束", "timeout": "超时", "cancelled": "已取消", "evicted": "让出内存", "error": "没跑起来", "lost": "丢了"}
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15",
        "-o", "ServerAliveCountMax=3"]
 
@@ -78,6 +78,7 @@ TOKEN_FILE = os.path.expanduser("~/.config/curryflow/github-token")
 SSH_MOUNT = "/opt/cf-ssh"
 KEEP = 7 * 86400
 GRACE = 1800
+GUARD_VERSION = 1            # another number when watch_memory changes: the guards that run leave for new ones
 ENDED = os.path.join(BASE, "ended")
 TMPDIR_KEEP = 3 * 86400
 SLOT_MAX = 50 << 30
@@ -319,13 +320,13 @@ def active_reservations():
                 pass
     return out
 
-CF_LABELS = ("id", "machine", "slot", "project", "commit", "who", "cmd", "start", "timeout", "cpus", "mem", "gpu", "workdir", "image")
+CF_LABELS = ("id", "machine", "slot", "project", "commit", "who", "cmd", "start", "timeout", "cpus", "mem", "gpu", "workdir", "image", "certain", "over")
 
-def ps_cf(*filters, everything=False):
+def ps_cf(*filters, everything=False, whole=False):
     """Our containers as `docker ps` tells them, in the shape of `docker inspect`. All that flow needs stands in the labels, and ps
     reads them from memory, while inspect waits for every container that is just being started or removed."""
     form = "{{.ID}}\t{{.Names}}\t{{.State}}\t" + "\t".join('{{.Label "cf.%s"}}' % x for x in CF_LABELS)
-    r = dkr(["ps", *(["-a"] if everything else []), "--filter", "label=curryflow=1", *(x for f in filters for x in ("--filter", f)), "--format", form], check=True)
+    r = dkr(["ps", *(["-a"] if everything else []), *(["--no-trunc"] if whole else []), "--filter", "label=curryflow=1", *(x for f in filters for x in ("--filter", f)), "--format", form], check=True)
     out = []
     for line in r.stdout.splitlines():
         cid, name, status, *labels = line.split("\t")
@@ -646,6 +647,122 @@ def in_use(slots_cfg, slot=""):
             used_mem += mem_bytes(cfg.get("mem")) or 0
     return used_cpus, used_mem, used_gpus, used_slots, used_workdirs
 
+# ---- memory. A job's request is its container's limit, and most jobs use a fraction of it. A pool with "overbook": 1.5 gives
+# out so many times its memory, while SPARE more than the new request is really free; a job that said --certain counts whole.
+# One guard a machine samples what every job really has (without the page cache), keeps its peak in PEAKS/<id>, and when less than
+# FLOOR is free ends the youngest job that came in by overbooking, before the kernel chooses one: flow's queue runs it again.
+
+PEAKS = os.path.join(BASE, "peak")
+SPARE, FLOOR = 25 << 30, 10 << 30
+
+def used_by(cid):
+    """Bytes the container has that cannot be given back: anonymous and shared memory. None when it is gone."""
+    try:
+        with open(f"/sys/fs/cgroup/system.slice/docker-{cid}.scope/memory.stat") as f:
+            stat = dict(line.split() for line in f)
+        return int(stat["anon"]) + int(stat["shmem"])
+    except (OSError, KeyError, ValueError):
+        return None
+
+def available():
+    with open("/proc/meminfo") as f:
+        return next(int(line.split()[1]) * 1024 for line in f if line.startswith("MemAvailable"))
+
+def over_room(pool, used_mem):
+    """What may be given out beyond the pool's memory now, to a job that can be run again; 0 beside the release candidate."""
+    if not pool.get("overbook"):
+        return 0
+    boxes = [(c["Id"], c["Config"]["Labels"]) for c in ps_cf(whole=True)]
+    if any(lb["cf.who"] == "candidate" for _, lb in boxes):
+        return 0
+    kept = sum(max(0, mem_bytes(lb["cf.mem"]) - (used_by(cid) or 0)) for cid, lb in boxes if lb["cf.certain"])
+    return max(0, min(int(mem_bytes(pool["mem"]) * pool["overbook"]) - used_mem, available() - kept - SPARE))
+
+def peak_of(rid):
+    try:
+        with open(os.path.join(PEAKS, rid)) as f:
+            return int(f.read())
+    except (OSError, ValueError):
+        return 0
+
+def guard():
+    """Forks the machine's guard unless one of this flow is there. It lives as long as jobs run."""
+    os.makedirs(PEAKS, mode=0o700, exist_ok=True)
+    mark = os.path.join(PEAKS, ".flow")
+    version = str(GUARD_VERSION)
+    try:
+        same = open(mark).read() == version
+    except OSError:
+        same = False
+    if not same:                            # the old one sees it and leaves
+        with open(mark, "w") as f:
+            f.write(version)
+    sys.stdout.flush()
+    if os.fork():
+        return
+    try:
+        os.setsid()
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        if os.fork():
+            os._exit(0)
+        lock = open(os.path.join(PEAKS, ".lock"), "w")
+        for _ in range(20):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if same:
+                    os._exit(0)
+                time.sleep(1)
+        else:
+            os._exit(0)
+        watch_memory(mark, version)
+    finally:
+        os._exit(0)
+
+def watch_memory(mark, version):
+    boxes, peaks, asked, seen = [], {}, 0, time.time()
+    while True:
+        now = time.time()
+        if now - asked > 15:
+            asked = now
+            try:
+                boxes = [(c["Id"], c["Config"]["Labels"]) for c in ps_cf(whole=True)]
+            except (SystemExit, subprocess.SubprocessError):
+                pass                        # docker is slow: those known are watched on
+            if open(mark).read() != version or now - seen > 120:
+                return
+            for e in os.scandir(PEAKS):
+                if not e.name.startswith(".") and now - e.stat().st_mtime > KEEP:
+                    os.unlink(e.path)
+        for cid, lb in boxes:
+            have = used_by(cid)
+            if have is None:
+                continue
+            seen = now
+            if have > peaks.get(lb["cf.id"], 0) * 1.02:
+                peaks[lb["cf.id"]] = have
+                with open(os.path.join(PEAKS, lb["cf.id"] + ".tmp"), "w") as f:
+                    f.write(str(have))
+                os.replace(os.path.join(PEAKS, lb["cf.id"] + ".tmp"), os.path.join(PEAKS, lb["cf.id"]))
+        free = available()
+        if free < FLOOR:
+            over = [(int(lb["cf.start"] or 0), cid, lb) for cid, lb in boxes if lb["cf.over"] and used_by(cid) is not None]
+            if over:
+                _, cid, lb = max(over)
+                path = os.path.join(BASE, "meta", f"{lb['cf.id']}.json")
+                jdump(path, {**(jload(path) or {"id": lb["cf.id"]}), "evicted": f"机器真正空闲的内存只剩 {fmt_gib(free)}，这个作业是超额放进来的里最晚的一个，先结束它，不是它自己的错"}, mode=0o600)
+                try:
+                    dkr(["kill", cid], timeout=20)
+                except subprocess.TimeoutExpired:
+                    pass
+                boxes = [b for b in boxes if b[0] != cid]
+                time.sleep(3)               # its memory comes back before the next one is looked at
+                continue
+        time.sleep(2)
+
 def op_room():
     """What a job without a slot could get now, and what became of the jobs in "ids"."""
     m = REQ["mconf"]
@@ -660,8 +777,9 @@ def op_room():
         if d:
             ended[rid] = {k: d.get(k) for k in ("code", "reason")}
     full = pool.get("jobs") and len(dirs) >= pool["jobs"]
+    over = 0 if NATIVE else over_room(pool, used_mem)
     print(json.dumps({"free": 0 if full else len(cpus - used_cpus), "threads": len(cpus), "most": pool.get("job_threads") or len(cpus),
-                      "mem": mem_bytes(pool["mem"]) - used_mem, "ended": ended}))
+                      "mem": mem_bytes(pool["mem"]) - used_mem, "over": over, "ended": ended}))
 
 def op_start():
     m = REQ["mconf"]
@@ -756,7 +874,10 @@ def op_start():
             if busy_g:
                 die(f"请求的 GPU {','.join(sorted(busy_g))} 已被其他在跑作业占用", 99)
 
-        if pool_mem and used_mem + req_mem > pool_mem:
+        over = False
+        if pool_mem and used_mem + req_mem > pool_mem and REQ.get("again") and not REQ.get("certain") and not NATIVE:
+            over = req_mem <= over_room(pool, used_mem)
+        if pool_mem and used_mem + req_mem > pool_mem and not over:
             die(f"授权内存不足：请求 {fmt_gib(req_mem)}，当前已占 {fmt_gib(used_mem)} / {fmt_gib(pool_mem)}", 99)
 
         chosen_cpus, cpuset_mems = allocate_cpus(pool_cpus, used_cpus, req_cpus_spec, req_threads)
@@ -893,6 +1014,8 @@ def op_start():
             "--label", f"cf.gpu={gpu_req}",
             "--label", f"cf.workdir={workdir}",
             "--label", f"cf.image={other}",
+            "--label", f"cf.certain={'1' if REQ.get('certain') else ''}",
+            "--label", f"cf.over={'1' if over else ''}",
         ]
         if os.path.isfile(TOKEN_FILE) and not bare:
             run_args.extend(["-v", f"{TOKEN_FILE}:/run/cf-gh-token:ro"])
@@ -935,6 +1058,7 @@ def op_start():
 
     print(json.dumps({"id": rid, "slot": slot_label, "cpus": cpus_spec, "threads": len(chosen_cpus),
                       "mem": fmt_gib(req_mem), "gpu": gpu_req}))
+    guard()
 
 def tail_container(cid, n=40):
     if n <= 0:
@@ -980,6 +1104,8 @@ def summarize_container(c, tail_n=40):
         note_txt = ""
         if meta.get("cancelled"):
             reason, code = "cancelled", 143
+        elif meta.get("evicted"):
+            reason, code, note_txt = "evicted", 137, meta["evicted"]
         elif st.get("OOMKilled"):
             reason = "exit"
             code = code or 137
@@ -989,7 +1115,7 @@ def summarize_container(c, tail_n=40):
             note_txt = f"超过 {timeout_s} 秒超时结束"
         else:
             reason = "exit"
-        d.update(code=code, reason=reason, note=note_txt, end=end, secs=secs, tail=lines)
+        d.update(code=code, reason=reason, note=note_txt, end=end, secs=secs, tail=lines, peak=peak_of(rid))
     return d
 
 def read_alerts(machine):
@@ -1646,6 +1772,9 @@ def show(d):
     print(f"[flow] {d['machine']}:{d['id']} {VERDICT.get(d.get('reason'), d.get('reason'))}：退出码 {d.get('code')}，"
           f"{span(d.get('secs') or 0)}，{res_tag}" + (f"，内存最多 {d['peak'] / 2 ** 30:.1f} GiB" if d.get("peak") else "") + (f"；{d['note']}" if d.get("note") else "")
           + (f"；最后一行：{d['last']}" if d.get("last") else ""))
+    asked, peak = bytes_of(d["mem"]) if d.get("mem") else 0, d.get("peak") or 0
+    if peak and asked >= 4 << 30 and peak < asked / 3 and (d.get("secs") or 0) > 30:
+        print(f"[flow] 内存要了 {d['mem']}，最多只用了 {peak / 2 ** 30:.1f} GiB：下次写 --mem {max(1, -(-peak * 3 // (2 << 30)))}GiB，别人就能早点跑")
     print(f"[flow] 查看日志：flow log {d['machine']}:{d['id']} -n 200")
     sys.stdout.flush()
 
@@ -1788,7 +1917,7 @@ def run_queued(a):
     sha, mine = resolve(a, project["repo"])
     now = time.time()
     t = {"id": f"q:{time.strftime('%m%d-%H%M%S')}-{os.urandom(2).hex()}", "at": now, "first": a.first or "", "machine": a.machine, "os": a.os,
-         "trusted": a.trusted, "not": a.not_, "threads": threads, "mem": mem, "timeout": a.timeout, "project": a.project, "commit": sha, "local": mine, "cwd": os.getcwd(),
+         "trusted": a.trusted, "certain": a.certain, "not": a.not_, "threads": threads, "mem": mem, "timeout": a.timeout, "project": a.project, "commit": sha, "local": mine, "cwd": os.getcwd(),
          "needs": a.needs or [], "options": [x for k in ("slot", "cpus", "gpu", "image", "platform") if getattr(a, k) for x in ("--" + k, str(getattr(a, k)))] +
          [x for x, on in (("--isolated", a.isolated), ("--keys", a.keys), ("--clean", a.clean)) if on] + ["--timeout", str(a.timeout)],
          "command": a.command, "who": who(), "state": "waiting", "runs": [], "note": ""}
@@ -1852,7 +1981,7 @@ def place(t, machine):
     if t["needs"]:
         subprocess.run([sys.executable, os.path.join(ROOT, "prefix"), "--take", *t["needs"], "--machine", machine], capture_output=True, timeout=1800)
     r = subprocess.run([sys.executable, os.path.realpath(__file__), "run", "--machine", machine, *([] if "--cpus" in t["options"] else ["--threads", str(t["threads"])]), "--mem", t["mem"],
-                        "--project", t["project"], "--commit", t["commit"], *(["--local-commit"] if t["local"] else []), "--ticket", t["id"], *t["options"], "--no-wait", "--", *t["command"]],
+                        "--project", t["project"], "--commit", t["commit"], *(["--local-commit"] if t["local"] else []), *(["--certain"] if t.get("certain") else []), "--ticket", t["id"], *t["options"], "--no-wait", "--", *t["command"]],
                        capture_output=True, text=True, cwd=t["cwd"] if os.path.isdir(t["cwd"]) else "/", env={**os.environ, "CF_WHO": t["who"]}, timeout=1200)
     out = r.stdout.strip().splitlines()
     if r.returncode == 0 and out and out[-1].startswith(machine + ":"):
@@ -1883,7 +2012,7 @@ def cmd_dispatch(a):
             if job:
                 gone = t["state"] == "cancelled"
                 t["runs"].append({"machine": n, "id": job.split(":", 1)[1], "at": time.time()})
-                t.update(state="cancelled" if gone else "started", final=not machine_conf(n).get("caution"), note="")
+                t.update(state="cancelled" if gone else "started", final=not (machine_conf(n).get("caution") or (machine_conf(n).get("pool") or {}).get("overbook")), note="")
             elif "不足" in why or "正在" in why:               # somebody was quicker
                 t["note"] = ""
             else:
@@ -1929,7 +2058,9 @@ def cmd_dispatch(a):
                     t = ticket(t["id"])
                     run = t["runs"][-1]
                     run.update(end)
-                    if t["state"] != "started" or end["code"] == 0 or end["reason"] == "cancelled" or not [x for x in allowed({**t, "not": [*t["not"], n]})]:
+                    if t["state"] == "started" and end["reason"] == "evicted":
+                        t.update(state="waiting", note=f"在 {n} 上让出了内存，不是它的错，再跑一遍", certain=len(t["runs"]) > 1)
+                    elif t["state"] != "started" or end["code"] == 0 or end["reason"] == "cancelled" or not machine_conf(n).get("caution") or not [x for x in allowed({**t, "not": [*t["not"], n]})]:
                         t.update(state="cancelled" if t["state"] == "cancelled" else "done", final=True)
                     else:
                         t.update(state="waiting", note=f"{n} 上的失败（退出码 {end['code']}）不算，换一台再跑", **{"not": [*t["not"], n]})
@@ -1939,15 +2070,18 @@ def cmd_dispatch(a):
                 if rooms.get(n):
                     rooms[n]["free"] -= threads
                     rooms[n]["mem"] -= mem
+                    rooms[n]["over"] = rooms[n].get("over", 0) - mem
             chosen, hold = [], None
             for t in waiting:
                 can = [n for n in allowed(t) if rooms.get(n) and rooms[n]["most"] >= t["threads"] and not (hold and hold["machine"] == n)]
                 need = bytes_of(t["mem"])
-                there = [n for n in can if rooms[n]["free"] >= t["threads"] and rooms[n]["mem"] >= need]
+                room = lambda n: rooms[n]["mem"] if t.get("certain") else max(rooms[n]["mem"], rooms[n].get("over", 0))
+                there = [n for n in can if rooms[n]["free"] >= t["threads"] and room(n) >= need]
                 if there:
                     n = max(there, key=lambda n: (rooms[n]["free"] - t["threads"]) / rooms[n]["threads"])
                     rooms[n]["free"] -= t["threads"]
                     rooms[n]["mem"] -= need
+                    rooms[n]["over"] = rooms[n].get("over", 0) - need
                     chosen.append((t, n))
                 elif not hold and can and (t["first"] or time.time() - t["at"] > PATIENCE):
                     big = [n for n in can if count_cpus(machine_conf(n)["pool"]["cpus"]) >= t["threads"] and bytes_of(machine_conf(n)["pool"]["mem"]) >= need]
@@ -2015,6 +2149,8 @@ def cmd_run(a):
         "isolated": a.isolated,
         "keys": a.keys,
         "image": a.image,
+        "certain": a.certain,
+        "again": bool(a.ticket or not a.no_wait),       # somebody runs it again when it has to give its memory back
         "who": who(),
     }
     code, out = remote_call(a.machine, req, timeout=600)
@@ -2029,6 +2165,9 @@ def cmd_run(a):
     gpu_disp = f", gpu={started['gpu']}" if started.get("gpu") else ""
     note(f"{a.machine}:{rid} {a.project}@{sha[:12]} [{started['slot']} · cpus={started['cpus']} ({started['threads']}T) · mem={started['mem']}{gpu_disp}]：{cmd_disp}")
     d = follow(a.machine, rid, "wait")
+    if d.get("reason") == "evicted":
+        note(f"{a.machine}:{rid}：{d['note']}。排队再跑一遍")
+        return run_queued(a)
     show(d)
     return code_of(d)
 
@@ -2138,10 +2277,10 @@ def cmd_ls(a):
               [[t["id"], f"{t['threads']}T {t['mem']}" + (f" {t['machine']}" if t["machine"] else ""), span(time.time() - t["at"]), t["who"], t["project"],
                 cut(" ".join(t["command"]), 40), cut(("先：" + t["first"] + "；" if t["first"] else "") + t["note"], 50)] for t in tickets("waiting")])
     done.sort(key=lambda j: j.get("end") or 0, reverse=True)
-    table("最近结束", ["id", "结论", "退出码", "用时", "机器/槽位", "核", "项目", "命令", "最后一行"],
+    table("最近结束", ["id", "结论", "退出码", "用时", "机器/槽位", "核", "内存用/要", "项目", "命令", "最后一行"],
           [[f"{j['machine']}:{j['id']}", VERDICT.get(j["reason"], j["reason"]), j.get("code"),
             span(j.get("secs") or 0), f"{j['machine']}/{j.get('slot', '-')}", cut(j.get("cpus"), 18),
-            j.get("project"), cut(j.get("cmd"), 36), cut(j.get("last"), 52)]
+            (f"{j['peak'] / 2 ** 30:.1f}" if j.get("peak") else "-") + f"/{j.get('mem') or '-'}", j.get("project"), cut(j.get("cmd"), 36), cut(j.get("last"), 52)]
            for j in done[:a.n]])
     return 0
 
@@ -2159,6 +2298,7 @@ def main():
     r.add_argument("--queue", action="store_true", help="点了名的机器没空时也排队等它，而不是报错")
     r.add_argument("--first", metavar="WHY", help="排在别人前面，写明为什么（发布的修复）")
     r.add_argument("--trusted", action="store_true", help="不去硬件不可靠的机器（发布候选、要当证据的结果）")
+    r.add_argument("--certain", action="store_true", help="--mem 写的真会用到（例如很大的链接）：不超额放，也不会为别人让出内存")
     r.add_argument("--not", dest="not_", action="append", default=[], metavar="M", help="不去这台")
     r.add_argument("--os", choices=("linux", "mac", "any"), default="linux", help="不点名时去哪种机器")
     r.add_argument("--needs", action="append", metavar="KEY", help="作业要用的编好的东西（prefix 列的目录名，如 toolkit-...），开始前拷过去，在 $CF_DEPS_CACHE/ci/build 下")
