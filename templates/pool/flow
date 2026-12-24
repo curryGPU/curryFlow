@@ -1045,12 +1045,18 @@ def op_log():
 def op_ls():
     """What runs, and the newest 300 that ended: from their files, and from docker those not written down yet."""
     machine = REQ["machine"]
+    # One question for all states, and the files after it: a job that ends meanwhile is in one of the two, never in neither.
+    boxes = {c["Name"].lstrip("/").removeprefix("cf-"): c for c in ps_cf(everything=True)}
     files = sorted((e for e in os.scandir(ENDED) if e.name.endswith(".json")), key=lambda e: -e.stat().st_mtime)[:300] if os.path.isdir(ENDED) else []
     known = {e.name[:-5]: jload(e.path) for e in files}
-    names = [x for s in ("exited", "dead") for x in
-             dkr(["ps", "-a", "--filter", "label=curryflow=1", "--filter", f"status={s}", "--format", "{{.Names}}"]).stdout.split()]
-    fresh = [x for x in names if not os.path.exists(ended_path(x.removeprefix("cf-")))][:60]
-    ctrs = ps_cf()
+    ctrs, fresh = [], []
+    for rid, c in boxes.items():
+        if c["State"]["Running"]:
+            ctrs.append(c)
+        elif c["State"]["Status"] in ("exited", "dead", "removing") and not known.get(rid):
+            known[rid] = jload(ended_path(rid))
+            if not known[rid] and len(fresh) < 60:
+                fresh.append(c["Id"])
     if fresh:
         ctrs += json.loads(dkr(["inspect", *fresh]).stdout or "[]")
     def one(c):

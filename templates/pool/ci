@@ -181,9 +181,13 @@ class CI:
             if s["place"][0] not in self.seen:
                 continue            # its container goes on without us
             j = next((x for x in self.seen[s["place"][0]] if x["who"] == s["tag"]), None)
-            if j is None:
-                self.back(name, "its container is gone")
+            if j is None:                   # three times in a row: one look may have missed it
+                s["absent"] = s.get("absent", 0) + 1
+                if s["absent"] >= 3:
+                    s["absent"] = 0
+                    self.back(name, "its container is gone")
                 continue
+            s["absent"] = 0
             s["id"] = j["id"]
             if j.get("reason") == "cancelled":
                 # It says nothing of the commits: what was known stays, and it runs again when they move or with `ci run`.
