@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Pure-Docker multi-machine pool scheduler: slices NUMA/L3-aligned CPUs and memory from each host's authorized pool
 over SSH and runs every job in its own dedicated Docker container (`docker run -d --init`). Zero remote `executor`.
+On a machine with "runtime": "native" (a Mac) a job is a plain process of the user's, see below.
 
 usage: flow run --machine M [--slot S] [--threads N | --cpus SPEC] [--mem SIZE] [--gpu SPEC] --project P
                 [--commit REV | --here] [--timeout SECONDS] [--clean] [--isolated [--keys]] [--no-wait] [--image NAME]
@@ -19,6 +20,13 @@ With --keys it has them, in the same tree: the step before, which fetches what t
 "hosts" gives a running container of the machine a name in the job, for a server the image's tools ask (a licence server).
 CPUs, memory, the slot and the commit are as for every job; the work tree is one of the image's own (<slot directory>-NAME),
 and the container has the image's variables, not the machine's, and neither SSH keys, GitHub token nor proxy.
+
+"runtime": "native" (macOS): no container. A supervisor in a session of its own, which outlives the ssh connection, runs the
+command in the slot's work tree at low priority with the machine's "env", the CF_ variables, HOME, and no GitHub token. Threads
+and memory come out of the machine's pool as elsewhere, but macOS pins nothing: the job has to keep to CF_THREADS. Its memory
+is watched: over the limit it is ended with code 137. What the job started is ended with it, also in sessions of their own
+(ctest gives every test one). Job, log and result are in ~/curryflow/exec/<machine>/jobs/<id>. Not there: --image,
+--gpu, --platform, and --isolated, for nothing keeps such a job from the user's files.
 """
 import argparse
 import base64
@@ -43,10 +51,10 @@ SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAli
        "-o", "ServerAliveCountMax=4"]
 
 REMOTE_PY = r'''
-import base64, calendar, collections, fcntl, glob, json, os, pwd, re, shlex, shutil, signal, subprocess, sys, time
+import base64, calendar, collections, ctypes, fcntl, glob, json, os, pwd, re, shlex, shutil, signal, struct, subprocess, sys, time
 
 os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", "")
-DARWIN = sys.platform == "darwin"
+NATIVE = (REQ.get("mconf") or {}).get("runtime") == "native"
 HAS_NUMA_SYSFS = os.path.exists("/sys/devices/system/node/has_memory")
 BASE = os.path.expanduser("~/curryflow")
 TOKEN_FILE = os.path.expanduser("~/.config/curryflow/github-token")
@@ -54,6 +62,7 @@ SSH_MOUNT = "/opt/cf-ssh"
 KEEP = 7 * 86400
 TMPDIR_KEEP = 3 * 86400
 SLOT_MAX = 50 << 30
+LOG_MAX = 256 << 20
 GIT_TIMEOUT = 120
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 ID_RE = re.compile(r"\d{6}-\d{6}-[0-9a-f]{3,8}")
@@ -116,9 +125,6 @@ def docker_runner():
     if not shutil.which("docker"):
         die("宿主机未安装 Docker", 99)
     r = subprocess.run(["docker", "info"], capture_output=True, timeout=15)
-    if r.returncode != 0 and DARWIN and shutil.which("colima"):
-        subprocess.run(["colima", "start"], capture_output=True, timeout=120)
-        r = subprocess.run(["docker", "info"], capture_output=True, timeout=15)
     if r.returncode == 0:
         return lambda args, **kw: subprocess.run(["docker", *args], **kw)
     if shutil.which("sg"):
@@ -304,6 +310,11 @@ def inspect_all_cf(include_exited=True):
 
 def sweep_old():
     now = time.time()
+    if NATIVE:
+        for jd in glob.glob(os.path.join(jobs_dir(), "*-*")):
+            if now - os.stat(jd).st_mtime > KEEP and not held(jd):
+                shutil.rmtree(jd, ignore_errors=True)
+        return
     for c in inspect_all_cf(include_exited=True):
         st = c.get("State") or {}
         if st.get("Running"):
@@ -517,7 +528,11 @@ def op_start():
         die("--isolated 的作业只能用机器池的镜像", 99)
     if other:
         image = spec["image"]
-    if dkr(["image", "inspect", image]).returncode != 0:
+    if NATIVE:
+        image = "native"
+        if other or REQ.get("isolated") or REQ.get("platform") or REQ.get("gpu") not in (None, "none", "false", "False"):
+            die("这台机器直接跑作业，没有容器：--image、--isolated、--platform、--gpu 都不支持", 99)
+    elif dkr(["image", "inspect", image]).returncode != 0:
         die(f"本机没有 Docker 镜像 {image}" + ("" if other else "（先跑 templates/pool/container/make-image.sh）"), 99)
     hosts = image_hosts(spec)
 
@@ -572,8 +587,8 @@ def op_start():
     with open(lock_path, "w") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
         sweep_old()
-        running_ctrs = inspect_all_cf(include_exited=False)
-        resvs = active_reservations()
+        running_ctrs = [] if NATIVE else inspect_all_cf(include_exited=False)
+        resvs = active_reservations() + (native_running() if NATIVE else [])
 
         used_cpus = set()
         used_mem = 0
@@ -653,14 +668,16 @@ def op_start():
         deps_cache = os.path.expanduser(m["deps_cache"]) if m.get("deps_cache") else os.path.expanduser("~/deps/cache")
         deps_tools = os.path.expanduser(m.get("deps_tools") or os.path.join(os.path.dirname(deps_cache), "tools"))
         os.makedirs(deps_cache, exist_ok=True)
-        os.makedirs(deps_tools, exist_ok=True)
+        if not NATIVE:
+            os.makedirs(deps_tools, exist_ok=True)
 
         tree = prepare_worktree(workdir, project, mirror, sha, REQ.get("clean", False), deps_cache, image)
         uid, gid = os.getuid(), os.getgid()
         user = pwd.getpwuid(uid).pw_name
-        home = os.path.join(workdir, ".home")
+        home = os.path.expanduser("~") if NATIVE else os.path.join(workdir, ".home")
         os.makedirs(home, exist_ok=True)
-        pw_file, gr_file = prepare_etc_overlay(image, workdir, uid, gid, user, home, f"image-{other}" if other else "base")
+        if not NATIVE:
+            pw_file, gr_file = prepare_etc_overlay(image, workdir, uid, gid, user, home, f"image-{other}" if other else "base")
 
         argv = REQ["argv"]
         cmd_str = argv[0] if len(argv) == 1 else shlex.join(argv)
@@ -676,7 +693,7 @@ def op_start():
             "CF_MEM_GB": str(max(1, req_mem // (1024 ** 3))),
             "CF_PROJECT": project, "CF_COMMIT": sha,
             "CF_DEPS_CACHE": deps_cache,
-            "GIT_SSH_COMMAND": container_ssh(proxy),
+            "GIT_SSH_COMMAND": ssh_cmd_host(proxy) if NATIVE else container_ssh(proxy),
             "CUDA_VISIBLE_DEVICES": gpu_req if gpu_req else "",
         }
         if bare:
@@ -695,7 +712,7 @@ def op_start():
                 env[ek] = ("/opt/cf-bin:" if ek == "PATH" and spec.get("commands") else "") + str(ev)
                 continue
             val = str(ev).replace("~/", os.path.expanduser("~/"))
-            if ek == "PATH" and "/opt/tools/bin" not in val:
+            if ek == "PATH" and "/opt/tools/bin" not in val and not NATIVE:
                 val = "/opt/tools/bin:" + val
             env[ek] = val
 
@@ -705,6 +722,14 @@ def op_start():
             "timeout": timeout_s, "cpus": cpus_spec, "threads": len(chosen_cpus),
             "mem": fmt_gib(req_mem), "mem_bytes": req_mem, "gpu": gpu_req, "workdir": workdir, "image": other,
         }
+        if NATIVE:
+            with open(lock_path, "w") as lf:
+                fcntl.flock(lf, fcntl.LOCK_EX)
+                native_start(meta, tree, env)
+                os.unlink(resv_path)
+            print(json.dumps({"id": rid, "slot": slot_label, "cpus": cpus_spec, "threads": len(chosen_cpus),
+                              "mem": fmt_gib(req_mem), "gpu": ""}))
+            return
         jdump(os.path.join(BASE, "meta", f"{rid}.json"), meta, mode=0o600)
 
         clean_cmd_label = re.sub(r"\s+", " ", cmd_str).strip()[:180]
@@ -893,10 +918,156 @@ def op_ls():
     jobs.sort(key=lambda x: x.get("id") or "", reverse=True)
     print(json.dumps({"machine": machine, "jobs": jobs, "alerts": read_alerts(machine)}, ensure_ascii=False))
 
-def colab_dir():
-    return os.path.join(BASE, "colab-job")
+# ---- jobs without a container: Colab's and those of a machine with "runtime": "native". One directory each: meta.json, log,
+# exit.json when it has ended, `cancel` to end it.
 
-def colab_summarize(jdir, tail_n=40):
+def jobs_dir():
+    return os.path.join(BASE, "exec", REQ["machine"], "jobs") if NATIVE else os.path.join(BASE, "colab-job")
+
+def held(jdir):
+    """Whether the job's supervisor lives: it holds the lock, which goes with it."""
+    try:
+        with open(os.path.join(jdir, "lock")) as f:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+
+def native_running():
+    return [m for m in (jload(os.path.join(jd, "meta.json")) for jd in glob.glob(os.path.join(jobs_dir(), "*-*")) if held(jd)) if m]
+
+def native_start(meta, tree, env):
+    """The job's supervisor: this process forked, in a session of its own."""
+    jdir = os.path.join(jobs_dir(), meta["id"])
+    os.makedirs(jdir)
+    jdump(os.path.join(jdir, "meta.json"), meta, mode=0o600)
+    lock = open(os.path.join(jdir, "lock"), "w")        # the lock is the open file's: the supervisor has it when we are gone
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    sys.stdout.flush()
+    if os.fork():
+        lock.close()
+        return
+    try:
+        os.setsid()
+        os.closerange(3, lock.fileno())         # among them the pool's lock, which we would hold on to
+        os.closerange(lock.fileno() + 1, 256)
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        try:
+            end = supervise(jdir, meta, tree, env)
+        except BaseException as e:
+            end = {"code": 1, "reason": "error", "note": f"看管作业的进程出错：{e!r}"}
+        jdump(os.path.join(jdir, "exit.json"), {**end, "end": int(time.time())})
+    finally:
+        os._exit(0)
+
+class Processes:
+    """The processes of a job: the first one, what descends from it, what is in a process group of theirs, and what has lost its
+    parent and carries the job's id in its environment. A pid counts with its start time, so that one used again is no one's."""
+    def __init__(self, first, rid):
+        self.lib, self.libc = ctypes.CDLL("/usr/lib/libproc.dylib"), ctypes.CDLL(None)
+        self.mark, self.others = f"CF_JOB={rid}".encode(), set()
+        a, tick = self.about(first), (ctypes.c_uint32 * 2)()
+        self.mine = {first: a[2]} if a else {}
+        self.libc.mach_timebase_info(tick)
+        self.tick = tick[0] / tick[1] / 1e9       # seconds of one count of CPU time
+
+    def about(self, pid):
+        """(parent, group, start) or None."""
+        b = ctypes.create_string_buffer(136)
+        if self.lib.proc_pidinfo(pid, 3, ctypes.c_uint64(0), b, 136) != 136:       # PROC_PIDTBSDINFO
+            return None
+        v = struct.unpack("12I16s32s5Ii2Q", b.raw)
+        return v[4], v[15], (v[20], v[21])
+
+    def marked(self, pid):
+        mib, size = (ctypes.c_int * 3)(1, 49, pid), ctypes.c_size_t(1 << 20)        # KERN_PROCARGS2: arguments and environment
+        b = ctypes.create_string_buffer(size.value)
+        return self.libc.sysctl(mib, 3, b, ctypes.byref(size), None, ctypes.c_size_t(0)) == 0 and self.mark in b.raw[:size.value].split(b"\0")
+
+    def look(self):
+        """The pids now."""
+        pids = (ctypes.c_int * 16384)()
+        n = self.lib.proc_listpids(4, os.getuid(), pids, ctypes.sizeof(pids)) // 4        # PROC_UID_ONLY
+        now = {p: a for p in pids[:n] if p and p != os.getpid() for a in [self.about(p)] if a}
+        self.mine = {p: t for p, t in self.mine.items() if p in now and now[p][2] == t}
+        self.others = {(p, t) for p, t in self.others if p in now and now[p][2] == t}
+        for p, (parent, _, start) in now.items():
+            if parent == 1 and p not in self.mine and (p, start) not in self.others:
+                if self.marked(p):
+                    self.mine[p] = start
+                else:
+                    self.others.add((p, start))
+        while True:
+            groups = {now[p][1] for p in self.mine}
+            new = {p: a[2] for p, a in now.items() if p not in self.mine and (a[0] in self.mine or a[1] in groups)}
+            if not new:
+                return list(self.mine)
+            self.mine.update(new)
+
+    def use(self):
+        """(memory as macOS charges it, {pid: CPU seconds})."""
+        mem, cpu = 0, {}
+        for p in self.mine:
+            b = ctypes.create_string_buffer(96)
+            if self.lib.proc_pid_rusage(p, 0, b) == 0:
+                v = struct.unpack("16s10Q", b.raw)
+                mem, cpu[p] = mem + v[8], (v[1] + v[2]) * self.tick
+        return mem, cpu
+
+    def end(self, first=signal.SIGTERM, grace=10):
+        t0 = time.time()
+        while self.look() and time.time() - t0 < grace + 10:
+            for p in self.mine:
+                try:
+                    os.kill(p, first if time.time() - t0 < grace else signal.SIGKILL)
+                except OSError:
+                    pass
+            if first == signal.SIGTERM:
+                first = 0           # once; then wait
+            time.sleep(0.2)
+
+def supervise(jdir, meta, tree, env):
+    log_path, limit, t0 = os.path.join(jdir, "log"), meta["mem_bytes"], time.time()
+    with open(log_path, "ab") as log:
+        # Low priority: whoever sits at the machine goes first.
+        p = subprocess.Popen(["/usr/sbin/taskpolicy", "-c", "utility", "/usr/bin/nice", "-n", "10", "/bin/bash", "-c", meta["cmd"]],
+                             cwd=tree, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    jdump(os.path.join(jdir, "meta.json"), {**meta, "pgid": p.pid}, mode=0o600)
+    job, told, before, peak = Processes(p.pid, meta["id"]), time.time(), {}, 0
+    while True:
+        time.sleep(0.5)
+        code, now, n = p.poll(), time.time(), len(job.look())
+        mem, cpu = job.use()
+        peak = max(peak, mem)
+        if now - told >= 5:                 # for the heartbeat
+            busy = sum(max(0, c - before.get(q, 0)) for q, c in cpu.items()) / (now - told)
+            jdump(os.path.join(jdir, "now.json"), {"mem": mem, "procs": n, "busy": round(busy, 1)})
+            told, before = now, cpu
+        if os.stat(log_path).st_size > LOG_MAX:
+            os.truncate(log_path, 0)        # as Docker's log of one file
+        if code is not None:
+            end = {"code": code if code >= 0 else 128 - code, "reason": "exit"}
+        elif os.path.exists(os.path.join(jdir, "cancel")):
+            end = {"code": 143, "reason": "cancelled"}
+        elif mem > limit:
+            end = {"code": 137, "reason": "exit", "note": f"用了 {mem / 2 ** 30:.1f} GiB 内存，超出上限 {fmt_gib(limit)}，已结束"}
+        elif now - t0 >= meta["timeout"]:
+            end = {"code": 124, "reason": "timeout", "note": f"超过 {meta['timeout']} 秒超时结束"}
+        else:
+            continue
+        break
+    job.end(signal.SIGKILL if end["code"] == 137 and code is None else signal.SIGTERM)
+    try:
+        p.wait(10)
+    except subprocess.TimeoutExpired:
+        end["note"] = end.get("note", "") + f"（进程 {p.pid} 结束不了）"
+    return {**end, "peak": peak}
+
+def job_summarize(jdir, tail_n=40):
     meta = jload(os.path.join(jdir, "meta.json")) or {}
     ex = jload(os.path.join(jdir, "exit.json"))
     log_p = os.path.join(jdir, "log")
@@ -915,12 +1086,14 @@ def colab_summarize(jdir, tail_n=40):
     }
     if ex:
         d.update(code=ex["code"], reason=ex["reason"], note=ex.get("note", ""),
-                 end=ex["end"], secs=max(0, ex["end"] - d["start"]), tail=lines)
+                 end=ex["end"], secs=max(0, ex["end"] - d["start"]), tail=lines, peak=ex.get("peak"))
     else:
-        alive = pid_exists(meta.get("pgid", 0))
+        alive = held(jdir) if NATIVE else pid_exists(meta.get("pgid", 0))
+        if NATIVE and not alive and os.path.exists(os.path.join(jdir, "exit.json")):
+            return job_summarize(jdir, tail_n)          # it ended between the two looks
         if not alive:
             now_i = int(time.time())
-            ex = {"code": 255, "reason": "lost", "note": "Colab 实例重启或进程已退出", "end": now_i}
+            ex = {"code": 255, "reason": "lost", "note": "机器重启过，或看管作业的进程没了" if NATIVE else "Colab 实例重启或进程已退出", "end": now_i}
             jdump(os.path.join(jdir, "exit.json"), ex)
             d.update(code=255, reason="lost", note=ex["note"], end=now_i, secs=max(0, now_i - d["start"]), tail=lines)
         else:
@@ -933,13 +1106,13 @@ def colab_op_start():
         die("Colab 节点没有别的镜像", 99)
     project, sha, repo = REQ["project"], REQ["commit"], REQ["repo"]
     mirror = ensure_mirror_commit(project, repo, sha, proxy=m.get("proxy"))
-    cdir = colab_dir()
+    cdir = jobs_dir()
     os.makedirs(cdir, exist_ok=True)
     with open(os.path.join(cdir, "colab.lock"), "w") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
         for jd in glob.glob(os.path.join(cdir, "*-*")):
             if os.path.isdir(jd):
-                st = colab_summarize(jd, 0)
+                st = job_summarize(jd, 0)
                 if st.get("running"):
                     die(f"Colab 节点正在运行作业 {st['id']}", 99)
                 if st.get("end") and time.time() - st["end"] > KEEP:
@@ -1001,31 +1174,33 @@ def colab_op_start():
         jdump(os.path.join(jdir, "meta.json"), meta, mode=0o600)
     print(json.dumps({"id": rid, "slot": "c0", "cpus": cpus_spec, "threads": threads_n, "mem": mem_s, "gpu": ""}))
 
-def colab_find(rid):
-    jdir = os.path.join(colab_dir(), rid)
+def job_find(rid):
+    jdir = os.path.join(jobs_dir(), rid)
     if not os.path.isfile(os.path.join(jdir, "meta.json")):
-        die(f"Colab 节点上没有作业 {rid}", 1)
+        die(f"这台机器上没有作业 {rid}", 1)
     return jdir
 
-def colab_op_wait():
-    jdir = colab_find(REQ["id"])
+def job_op_wait():
+    jdir = job_find(REQ["id"])
     while True:
-        d = colab_summarize(jdir, 40)
+        d = job_summarize(jdir, 40)
         if not d.get("running"):
             print("CF-END " + json.dumps(d, ensure_ascii=False), flush=True)
             return
         time.sleep(3)
 
-def colab_op_cancel():
-    jdir = colab_find(REQ["id"])
+def job_op_cancel():
+    jdir = job_find(REQ["id"])
     open(os.path.join(jdir, "cancel"), "w").close()
     t0 = time.time()
-    while time.time() - t0 < 15:
-        d = colab_summarize(jdir, 40)
+    while time.time() - t0 < (40 if NATIVE else 15):
+        d = job_summarize(jdir, 40)
         if not d.get("running"):
             print("CF-END " + json.dumps(d, ensure_ascii=False), flush=True)
             return
         time.sleep(1)
+    if NATIVE:
+        die(f"作业 {REQ['id']} 40 秒内没有结束，看管它的进程还在", 1)
     meta = jload(os.path.join(jdir, "meta.json")) or {}
     if meta.get("pgid"):
         try:
@@ -1033,27 +1208,29 @@ def colab_op_cancel():
         except OSError:
             pass
     jdump(os.path.join(jdir, "exit.json"), {"code": 143, "reason": "cancelled", "end": int(time.time())})
-    print("CF-END " + json.dumps(colab_summarize(jdir, 40), ensure_ascii=False), flush=True)
+    print("CF-END " + json.dumps(job_summarize(jdir, 40), ensure_ascii=False), flush=True)
 
-def colab_op_log():
-    jdir = colab_find(REQ["id"])
-    for l in colab_summarize(jdir, int(REQ.get("n") or 100)).get("tail") or []:
-        print(l)
+def job_op_log():
+    jdir = job_find(REQ["id"])
+    log_p = os.path.join(jdir, "log")
+    if os.path.isfile(log_p):
+        for l in open(log_p, errors="replace").read().splitlines()[-int(REQ.get("n") or 100):]:
+            print(ANSI.sub("", l.rstrip("\r")))
 
-def colab_op_ls():
+def job_op_ls():
     jobs = []
-    if os.path.isdir(colab_dir()):
-        for jd in glob.glob(os.path.join(colab_dir(), "*-*")):
+    if os.path.isdir(jobs_dir()):
+        for jd in glob.glob(os.path.join(jobs_dir(), "*-*")):
             if os.path.isfile(os.path.join(jd, "meta.json")):
-                d = colab_summarize(jd, 5)
+                d = job_summarize(jd, 5)
                 d.pop("tail", None)
                 jobs.append(d)
     jobs.sort(key=lambda x: x.get("id") or "", reverse=True)
     print(json.dumps({"machine": REQ["machine"], "jobs": jobs, "alerts": read_alerts(REQ["machine"])}, ensure_ascii=False))
 
-if (REQ.get("mconf") or {}).get("colab"):
-    {"mirror": op_mirror, "start": colab_op_start, "wait": colab_op_wait,
-     "cancel": colab_op_cancel, "log": colab_op_log, "ls": colab_op_ls}[REQ["op"]]()
+if (REQ.get("mconf") or {}).get("colab") or NATIVE:
+    {"mirror": op_mirror, "start": op_start if NATIVE else colab_op_start, "wait": job_op_wait,
+     "cancel": job_op_cancel, "log": job_op_log, "ls": job_op_ls}[REQ["op"]]()
 else:
     {"mirror": op_mirror, "start": op_start, "wait": op_wait, "cancel": op_cancel, "log": op_log, "ls": op_ls}[REQ["op"]]()
 '''
@@ -1117,7 +1294,7 @@ def is_pool_machine(name, c, include_inactive_colab=False):
         return False
     if c.get("colab"):
         return True if include_inactive_colab else (name in colab_active())
-    return bool(c.get("pool") or c.get("runtime") == "docker" or
+    return bool(c.get("pool") or c.get("runtime") in ("docker", "native") or
                 any(s.get("container") for s in (c.get("slots") or {}).values()))
 
 
@@ -1224,7 +1401,7 @@ def show(d):
     if d.get("cpus"):
         res_tag += f" (cpus={d['cpus']})"
     print(f"[flow] {d['machine']}:{d['id']} {VERDICT.get(d.get('reason'), d.get('reason'))}：退出码 {d.get('code')}，"
-          f"{span(d.get('secs') or 0)}，{res_tag}" + (f"；{d['note']}" if d.get("note") else "")
+          f"{span(d.get('secs') or 0)}，{res_tag}" + (f"，内存最多 {d['peak'] / 2 ** 30:.1f} GiB" if d.get("peak") else "") + (f"；{d['note']}" if d.get("note") else "")
           + (f"；最后一行：{d['last']}" if d.get("last") else ""))
     print(f"[flow] 查看日志：flow log {d['machine']}:{d['id']} -n 200")
     sys.stdout.flush()
@@ -1252,12 +1429,12 @@ def follow(machine, rid, op="wait"):
                     return json.loads(line[7:])
         except KeyboardInterrupt:
             p.kill()
-            note(f"已断开等待；容器仍在后台运行：flow wait {machine}:{rid} 接着等，flow cancel {machine}:{rid} 结束")
+            note(f"已断开等待；作业仍在后台运行：flow wait {machine}:{rid} 接着等，flow cancel {machine}:{rid} 结束")
             sys.exit(130)
         rc = p.wait()
-        if rc != 255:
-            die(f"{machine} 上的 Docker 作业 {rid} 未返回结论（退出码 {rc}）")
-        note(f"和 {machine} 的连接断了，{RETRY} 秒后重连（容器运行不受影响）")
+        if rc != 255 and rc >= 0:           # below 0: somebody ended the ssh
+            die(f"{machine} 上的作业 {rid} 未返回结论（退出码 {rc}）")
+        note(f"和 {machine} 的连接断了，{RETRY} 秒后重连（作业不受影响）")
         time.sleep(RETRY)
 
 
@@ -1326,7 +1503,7 @@ def cmd_run(a):
     }
     code, out = remote_call(a.machine, req, timeout=600)
     if code:
-        die(f"{a.machine} 上启动 Docker 作业失败")
+        die(f"{a.machine} 上启动作业失败")
     started = json.loads(out)
     rid = started["id"]
     if a.no_wait:
@@ -1391,7 +1568,7 @@ def span(seconds):
 
 
 def cut(text, n):
-    text = str(text or "")
+    text = " ".join(str(text or "").split())
     return text if len(text) <= n else text[:n - 1] + "…"
 
 

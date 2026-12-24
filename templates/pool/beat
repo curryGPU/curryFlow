@@ -28,12 +28,12 @@ With --probe (e.g. `ssh <host> python3 - --probe < beat`), prints the host's NUM
 container backend and suggested slot CPU ranges as JSON without reading machines.json.
 
 macOS (DARWIN) has no /proc and pins no thread: CPU times come from Mach, memory and swapping from sysctl and vm_stat,
-and the machine is one node. A slot there has no CPUs of its own (its `cpus` only count its threads), so its busy
-threads are the machine's: what its load takes of the slot's share once the CPUs outside the slot are full, or the
-whole load up to the slot's size while the slot runs a job; its top processes are the machine's.
+and the machine is one node. The jobs of a machine with "runtime": "native" are no containers: flow's records name them, and
+their supervisors say what they use. The `cpus` of such a job only count its threads.
 """
 import argparse
 import collections
+import glob
 import json
 import os
 import pwd
@@ -254,8 +254,22 @@ def docker_containers():
     return out
 
 
-def containers():
-    return docker_containers()
+def native_jobs(name):
+    """The jobs flow runs without a container (machines.json "runtime": "native"), as docker_containers gives those of the pool.
+    Their supervisors write what they use every five seconds; one that no longer does is gone."""
+    out = []
+    for path in glob.glob(os.path.expanduser(f"~/curryflow/exec/{name}/jobs/*/now.json")):
+        d = os.path.dirname(path)
+        meta, now = load_json(d + "/meta.json"), load_json(path)
+        if not meta or not now or os.path.exists(d + "/exit.json") or time.time() - os.path.getmtime(path) > 60:
+            continue
+        out.append({
+            "name": f"job-{meta['id']}", "state": "Running", "cpus": meta["cpus"], "mem_limit": meta["mem"], "mem_used": now["mem"],
+            "procs": now["procs"], "image": "native", "gpu": False, "work": [meta["workdir"]], "busy": now["busy"], "cf_slot": meta["slot"],
+            "cf_job": {"id": meta["id"], "who": meta["who"], "project": meta["project"], "commit": meta["commit"][:12],
+                       "cmd": meta["cmd"], "start": meta["start"]},
+        })
+    return out
 
 
 def processes():
@@ -345,7 +359,7 @@ def alerts(name, mem, boxes, rate):
     for c in boxes or []:
         limit = mem_bytes(c.get("mem_limit"))
         if limit and (c.get("mem_used") or 0) > MEM_USED * limit:
-            found.append({"what": f"内存 {c['name']}", "text": f"容器 {c['name']} 用了 {c['mem_used'] / 2 ** 30:.1f} GiB，"
+            found.append({"what": f"内存 {c['name']}", "text": f"{'作业' if c.get('image') == 'native' else '容器'} {c['name']} 用了 {c['mem_used'] / 2 ** 30:.1f} GiB，"
                           f"上限 {limit / 2 ** 30:.0f} GiB"})
     if mem["total"] and mem["avail"] < MEM_AVAIL * mem["total"]:
         found.append({"what": "内存", "text": f"可用 {mem['avail'] / 2 ** 30:.1f} GiB，共 {mem['total'] / 2 ** 30:.0f} GiB"})
@@ -362,7 +376,8 @@ def alerts(name, mem, boxes, rate):
 
 
 def collect(name, conf):
-    mem, boxes, rate = memory(), containers(), swap_rate()
+    native = conf.get("runtime") == "native"
+    mem, boxes, rate = memory(), native_jobs(name) if native else docker_containers(), swap_rate()
     CONTAINER_OWNER.clear()
     active_by_slot = {}
     for box in boxes or []:
@@ -407,8 +422,8 @@ def collect(name, conf):
             cspec = box.get("cpus") or d.get("cpus") or pool_cpus
             tcnt = len(cpu_list(cspec)) or int(d.get("threads") or 1)
             row = {
-                "name": s, "cpus": cspec, "threads": tcnt, "busy": total(cspec),
-                "top": top(cspec), "mem": box.get("mem_limit") or d.get("mem") or pool_cfg.get("default_mem") or "",
+                "name": s, "cpus": cspec, "threads": tcnt, "busy": box.get("busy", total(cspec)),
+                "top": [] if native else top(cspec), "mem": box.get("mem_limit") or d.get("mem") or pool_cfg.get("default_mem") or "",
                 "container": box["name"], "job": box["cf_job"],
             }
             if d.get("note"):
@@ -442,8 +457,8 @@ def collect(name, conf):
         cspec = box.get("cpus") or pool_cpus
         tcnt = len(cpu_list(cspec)) or 1
         slot_rows.append({
-            "name": s, "cpus": cspec, "threads": tcnt, "busy": total(cspec),
-            "top": top(cspec), "mem": box.get("mem_limit") or "",
+            "name": s, "cpus": cspec, "threads": tcnt, "busy": box.get("busy", total(cspec)),
+            "top": [] if native else top(cspec), "mem": box.get("mem_limit") or "",
             "container": box["name"], "job": box["cf_job"],
         })
 
@@ -459,7 +474,7 @@ def collect(name, conf):
     for c in boxes or []:
         c_copy = {k: v for k, v in c.items() if not k.startswith("cf_")}
         if c_copy.get("cpus") and c_copy.get("state") == "Running":
-            c_copy["busy"] = total(c_copy["cpus"])
+            c_copy.setdefault("busy", total(c_copy["cpus"]))
         clean_boxes.append(c_copy)
 
     beat = {
@@ -497,8 +512,8 @@ def probe_darwin():
         "host": os.uname().nodename, "os": "macOS " + run(["sw_vers", "-productVersion"]).strip(),
         "cpu": sysctl("machdep.cpu.brand_string"), "mem_gb": mem["total"] >> 30, "avail_gb": mem["avail"] >> 30,
         "threads": len(load), "busy_threads": round(sum(load.values()), 1), "perf_levels": levels, "pinning": False,
-        "note": "macOS 不钉核、没有 cgroup：槽位写成线程数配额（cpus 0-<N-1>）和内存预算，机器标 named_only",
-        "gpus": gpus(), "containers": containers(), "disks": disks(["/", os.path.expanduser("~")]),
+        "note": "macOS 不钉核、没有 cgroup：登记 runtime native，pool 写成线程数（cpus 0-<N-1>）和内存预算",
+        "gpus": gpus(), "disks": disks(["/", os.path.expanduser("~")]),
         "load1": os.getloadavg()[0],
     }, ensure_ascii=False, indent=1))
 
@@ -544,7 +559,7 @@ def probe():
     mem = memory()
     print(json.dumps({
         "host": os.uname().nodename, "mem_gb": mem["total"] >> 30, "avail_gb": mem["avail"] >> 30,
-        "numa": nodes, "sim_slots": sims, "gpus": gpus(), "containers": containers(),
+        "numa": nodes, "sim_slots": sims, "gpus": gpus(), "containers": docker_containers(),
         "disks": disks(["/", os.path.expanduser("~")]), "load1": os.getloadavg()[0],
     }, ensure_ascii=False, indent=1))
 
