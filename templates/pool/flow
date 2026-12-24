@@ -401,8 +401,12 @@ def op_sweep():
         except OSError:
             print("another sweep is at it")
             return
-        ids = [x for s in ("exited", "dead", "created") for x in
-               dkr(["ps", "-aq", "--no-trunc", "--filter", "label=curryflow=1", "--filter", f"status={s}"]).stdout.split()[::-1]]
+        def waits(c):               # written down, and its half hour is not over
+            try:
+                return time.time() - os.stat(ended_path(c["Name"].lstrip("/").removeprefix("cf-"))).st_mtime <= GRACE
+            except OSError:
+                return False
+        ids = [c["Id"] for c in ps_cf("status=exited", "status=dead", "status=created", everything=True)[::-1] if not waits(c)]
         for cid in ids[:n]:
             if time.time() - begin > int(REQ.get("seconds") or 40):
                 break
