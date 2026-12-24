@@ -249,7 +249,20 @@ svg.sp line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-s
         ${parts.filter(([, x]) => (x.with || []).length).map(([p, x]) => `<div class="dim mono" style="font-size:12px">${esc(p)}：${esc(x.with.join(" "))}</div>`).join("")}
         ${parts.filter(([, x]) => x.tail.length).map(([p, x]) => fold("log-" + esc(p), `${esc(p)} 的最后几行`, `<pre>${esc(x.tail.join("\n"))}</pre>`)).join("")}`)}</div>`;
   }
-  function ci(c) {
+  // How much of the pool works, a machine at a time, and what waits for room: ci's jobs and flow's queue.
+  const cpus = (spec) => String(spec || "").split(",").reduce((n, p) => { const [a, b] = p.split("-"); return p ? n + (b === undefined ? 1 : b - a + 1) : n; }, 0);
+  function pool(machines, c) {
+    const rows = (machines || []).filter((m) => m.conf.auto && m.conf.pool).map((m) => {
+      const all = cpus(m.conf.pool.cpus), p = (m.beat || {}).pool, gone = !m.beat || secs(m.beat.at) > 300;
+      return { name: m.name, all, used: gone || !p ? null : p.used_threads };
+    });
+    if (!rows.length) return "";
+    const known = rows.filter((r) => r.used != null), sum = (k) => known.reduce((n, r) => n + r[k], 0);
+    const queue = (machines || []).flatMap((m) => (m.beat || {}).queue || []), due = Object.values((c || {}).jobs || {}).filter((j) => j.due && !j.phase).length;
+    const oldest = queue.length ? Math.min(...queue.map((q) => q.at)) : 0;
+    return `<p style="margin:0;font-size:13px">在用线程 <b>${sum("used")} / ${sum("all")}</b>：${rows.map((r) => r.used == null ? `<span class="stale">${esc(r.name)} 没有心跳</span>` : `${esc(r.name)} ${r.used}/${r.all}`).join("，")}。在等：排队的作业 ${queue.length} 个${queue.length ? `（要 ${queue.reduce((n, q) => n + q.threads, 0)} 线程，最久 ${span(Date.now() / 1000 - oldest)}）` : ""}，CI 的 ${due} 个</p>`;
+  }
+  function ci(c, machines) {
     $("ci-sec").hidden = !(c && c.repos);
     if (!c || !c.repos) return;
     const jobs = Object.entries(c.jobs), late = Date.now() / 1000 - c.at > 900;
@@ -260,7 +273,7 @@ svg.sp line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-s
     const errors = Object.entries(c.errors || {}).map(([k, e]) => `<p class="stale" style="margin:0;font-size:13px">${esc(k)}：${esc(e.text)}（${since(e.at)}起）</p>`).join("");
     const rows = jobs.map(([n, j]) => row([esc(n) + (j.long ? ' <span class="dim">长</span>' : ""), j.phase ? `${j.phase === "fetch" ? "取依赖" : "在跑"} ${span(Date.now() / 1000 - j.began)}，${esc(j.where)}` : j.due ? `等空位${j.why ? "：" + esc(j.why) : ""}` : '<span class="dim">没有新提交</span>',
       j.last ? `${span(j.last.secs)}，${esc(j.last.where)}，${since(j.last.at)}` : "-"])).join("");
-    $("ci").innerHTML = `${green}${notes}${errors}<div class="card" data-c="ci-repos">${Object.entries(c.repos).map(ciRepo).join("")}</div>
+    $("ci").innerHTML = `${pool(machines, c)}${green}${notes}${errors}<div class="card" data-c="ci-repos">${Object.entries(c.repos).map(ciRepo).join("")}</div>
       <details class="more" data-k="ci-jobs"><summary>作业</summary><div class="card scroll"><table class="t">${head(["作业", "现在", "上次用时"])}${rows}</table></div></details>`;
   }
   function render(s) {
@@ -279,7 +292,7 @@ svg.sp line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-s
     $("ov").innerHTML = '<div class="hd"><span>机器</span><span>槽位</span><span>CPU（忙线程）</span><span>内存</span><span></span></div>' + ms.map(overview).join("");
     const open = new Set([...document.querySelectorAll("details[open][data-k]")].map((d) => d.dataset.k));   // the page is drawn again every 30 s
     // Machines at work first; those without a heartbeat are in the overview already.
-    ci(s.ci);
+    ci(s.ci, s.machines);
     const rank = (m) => (m.beat.slots || []).some((x) => x.job) ? 0 : 1;
     $("machines").innerHTML = ms.filter((m) => m.beat && secs(m.beat.at) <= 200).sort((x, y) => rank(x) - rank(y)).map(machine).join("");
     document.querySelectorAll("details[data-k]").forEach((d) => { d.open = open.has(d.dataset.k); });

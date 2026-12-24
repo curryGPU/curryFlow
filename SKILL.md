@@ -50,7 +50,7 @@ curryPlan 机                收心跳、出"机器"页，每分钟自动同步�
 
 ## 协调：怎么分活与跑完一个任务
 
-1. **按授权派作业。** 用 `flow run --machine <机器> --slot <槽位>` 在当前任务已获准的机器和槽位上运行，授权范围内的重试无需再问。未指定或需要变更时先确认。flow 不排队，槽位忙时用 `flow ls` 核对，先推进其他工作。别人声明在用的机器不派，不占用槽位以外的宿主机 CPU。
+1. **按授权派作业。** 用 `flow run --project <项目> --threads <N> --mem <大小>` 不点名机器：第一台有空的就跑，都没空就排队，先来先跑；不要自己写重试循环。要点名用 `--machine <机器> --slot <槽位>`，没空会报错，加 `--queue` 就排队等它。授权范围内的重试无需再问。别人声明在用的机器不派，不占用槽位以外的宿主机 CPU。
 2. **本地 subagent 只写代码，重活归主会话。**
    - 除非人明确指定某个 subagent 去跑测试/综合，否则本地 subagent **只做代码阅读、静态分析和修改代码**。
    - **禁止建一堆 git worktree**：多个按文件切开的机械修改任务共用同一个工作树；用完的工作树及时清理。
@@ -158,8 +158,14 @@ flow run ... --no-wait -- <命令>      # 只打印 机器:作业号，容器由
 flow wait gpu-ws:<作业号>             # 接着等（ssh 断了、Ctrl-C 了都不影响容器运行）
 flow log gpu-ws:<作业号> -n 200
 flow cancel gpu-ws:<作业号>           # docker stop/kill 直接按内核 cgroup 回收整棵进程树
-flow ls [--machine gpu-ws]            # 各机器在跑容器、最近结束作业和告警
+flow ls [--machine gpu-ws]            # 各机器在跑容器、排队的、最近结束作业和告警
+flow run --project sim --threads 16 --mem 32GiB -- <命令>   # 不点名：第一台有空的，都没空就排队，号是 q:...
 ```
+
+- **排队。** 不写 `--machine`（或加 `--queue`）的作业是发起机上 `~/curryflow/queue/` 里的一张票，由一个自己起、没事就退的派发进程放到
+  机器上：`--first <原因>` 的在前，其余按先后；小作业可以插到放不下的大作业前面，但大作业等满 15 分钟（`--first` 的立刻）就给它留住最接近
+  放得下的那台。发起的进程被杀不丢位置，`flow wait q:<号>` 接着等。`machines.json` 里 `"auto": true` 的机器才参加；另有 `"caution"` 的机器
+  硬件不可靠：那里失败或丢了的作业自动换一台再跑，`--trusted` 的作业不去。`--needs <prefix 列的目录名>` 先把编好的东西拷过去。
 
 - `--commit` 是提交或 GitHub 上的分支、tag（默认 main）；`--here` 用当前仓库的 HEAD，经 ssh 直接推进目标机器的裸镜像
   `~/curryflow/mirror/<项目>.git`，GitHub 上不需要有这个提交。命令只有一个词时用 `bash -c` 跑。默认超时 4 小时，最长 24 小时。
