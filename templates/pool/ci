@@ -382,7 +382,7 @@ class CI:
             # start all the same is found by nobody and ends by itself.
             self.seen.pop(m, None)
             s.update(phase=None, wait=int(time.time()) + (0 if self.jobs[name].get("of") == "train" else 120), why=clean(err),
-                     refused={**{p: t for p, t in s.get("refused", {}).items() if t > time.time()}, f"{m}/{slot}": int(time.time()) + (30 if self.pool["machines"][m]["slots"][slot].get("owner") else 300)})      # what stood in ours is just ending
+                     refused={**{p: t for p, t in s.get("refused", {}).items() if t > time.time()}, f"{m}/{slot}": int(time.time()) + (30 if self.pool["machines"][m]["slots"][slot].get("owner") or self.jobs[name].get("of") == "train" else 300)})      # what stood in ours is just ending
 
     # -------- what the page shows
 

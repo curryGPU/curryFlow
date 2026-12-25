@@ -119,6 +119,9 @@ class Train:
             waits = waits or (next((f"{f} is for {b} first" for f, b in rules.items() if f in changes()), None) if rules else None)
             if commit not in read:
                 waits = next((f"{commit[:9]} changes {f} and is not named as reviewed" for f in changed for p in review.get("files", []) if fnmatch.fnmatch(f, p)), waits)
+                # Where every file needs it, so does every commit: one that a named commit stands on may be held for a reason of its own.
+                if review.get("files") == ["*"]:
+                    waits = waits or f"{commit[:9]} is not named as reviewed"
         if waits and self.t.setdefault("waits", {}).get(branch) != waits:
             self.event("waits", f"{branch}: {waits}", branch=branch, commits=commits)
         self.t.setdefault("waits", {})[branch] = waits
@@ -329,6 +332,16 @@ class Train:
             except OSError:
                 pass
 
+    @staticmethod
+    def slower(done):
+        """What the jobs say of cycles (a part REPO/cycles with NAME=BEFORE-NOW or NAME=untimed), for whoever reads that the train is in."""
+        said = []
+        for name, value in (w.split("=", 1) for l in done.values() for k, p in l["parts"].items() if k.endswith("/cycles") for w in p.get("with") or []):
+            before, _, now = value.partition("-")
+            said.append(f"{name} {before} -> {now} (+{int(now) / int(before) - 1:.0%})" if now else f"{name} has no cycles")
+        behind = [f"{n} {v}x" for n, v in sorted((w.split("=", 1) for l in done.values() for k, p in l["parts"].items() if k.endswith("/cycles-of-release") for w in p.get("with") or []), key=lambda x: -float(x[1]))]
+        return ("; SLOWER by a tenth or more than the main before: " + ", ".join(said) if said else "") + ("; cycles over those of the last release: " + ", ".join(behind) if behind else "")
+
     def arrive(self, done):
         run = self.t["run"]
         mains = {r: self.main(r) for r in run["tips"]}
@@ -348,7 +361,7 @@ class Train:
         self.ci.state["heads"].update(run["tips"])
         times = {j: l["secs"] for j, l in done.items()}
         self.t["merged"] = [*self.t["merged"], {"n": run["n"], "tips": run["tips"], "commits": run["commits"], "at": now, "secs": now - run["at"], "jobs": times, "stack": run["stack"]}][-50:]
-        self.event("merged", f"{', '.join(s['branch'] for s in run['stack'])}: main of {short(run['tips'])}, {(now - run['at']) / 60:.0f} min ({', '.join(f'{j} {t / 60:.0f}' for j, t in times.items())})", commits=run["tips"])
+        self.event("merged", f"{', '.join(s['branch'] for s in run['stack'])}: main of {short(run['tips'])}, {(now - run['at']) / 60:.0f} min ({', '.join(f'{j} {t / 60:.0f}' for j, t in times.items())})" + self.slower(done), commits=run["tips"])
         tells = self.ci.state["jobs"].get(self.conf.get("tells"))      # the job that stood for these mains before: the page, and the jobs "of" it
         if tells is not None:
             first = next(iter(done.values()))
