@@ -200,8 +200,8 @@ class Store:
     def create_run(self, *, kind: str, flow: str | None, task: str | None, source_ref: str,
                    revision_set_id: str | None, cwd: str, command: list[str], budget: dict[str, Any] | None = None,
                    parent_run_id: str | None = None, status: str = "queued", executor: str = "local",
-                   project: str | None = None) -> str:
-        rid = "RUN-" + time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(3)
+                   project: str | None = None, run_id: str | None = None) -> str:
+        rid = run_id or ("RUN-" + time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(3))
         ts = now()
         with self._lock, self.conn:
             self.conn.execute(
@@ -222,6 +222,22 @@ class Store:
             else:
                 rows = self.conn.execute("SELECT * FROM runs ORDER BY updated_at DESC LIMIT ?", (limit,)).fetchall()
             return [self._row(row) for row in rows if row]
+
+    def set_run_times(self, run_id: str, *, created_at: float | None = None, updated_at: float | None = None,
+                      ended_at: float | None = None) -> None:
+        fields = []
+        values: list[Any] = []
+        if created_at is not None:
+            fields.append("created_at=?"); values.append(created_at)
+        if updated_at is not None:
+            fields.append("updated_at=?"); values.append(updated_at)
+        if ended_at is not None:
+            fields.append("ended_at=?"); values.append(ended_at)
+        if not fields:
+            return
+        values.append(run_id)
+        with self._lock, self.conn:
+            self.conn.execute(f"UPDATE runs SET {','.join(fields)} WHERE id=?", values)
 
     def update_run(self, run_id: str, *, status: str | None = None, error: str | None = None,
                    expected_version: int | None = None) -> dict[str, Any]:
