@@ -59,24 +59,6 @@
 svg.sp { display: block; width: 100%; height: 48px; margin-top: 8px; }
 svg.sp polyline { fill: none; stroke: var(--accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
 svg.sp line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-stroke; }
-/* continuous integration: a commit a line, a stage a chip */
-.ci { display: grid; gap: 10px; }
-.ci .run { padding: 8px 0; border-top: 1px solid var(--line); }
-.ci .run:first-child { border: 0; padding-top: 2px; }
-.ci .what { display: flex; gap: 8px; align-items: baseline; font-size: 13px; min-width: 0; }
-.ci .what > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.ci .what .r { margin-left: auto; font-size: 12px; color: var(--ink-3); white-space: nowrap; }
-.ci .st { display: flex; flex-wrap: wrap; gap: 5px 6px; margin-top: 6px; font-size: 12px; }
-.ci .st span { padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--ink-2); white-space: nowrap; }
-.ci .st .ok { background: var(--accent-soft); border-color: transparent; }
-.ci .st .go { border-color: var(--accent); color: var(--accent); }
-.ci .st .bad { background: var(--warn); border-color: var(--warn); color: var(--surface); font-weight: 600; }
-.ci .st .flaky { border-color: var(--warn); color: var(--warn); font-weight: 600; }
-.ci .st .no { color: var(--ink-3); border-style: dashed; }
-.ci .new { margin: 6px 0 0; padding-left: 20px; font-size: 13px; color: var(--warn); }
-.ci details ul { margin: 6px 0 0; padding-left: 20px; font-size: 13px; }
-.ci .what .st { margin: 0; }
-.ci pre { margin: 6px 0 0; padding: 8px 10px; max-height: 320px; overflow: auto; background: var(--sunk); border-radius: 6px; font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 760px) {
   .ov .hd { display: none; }
   .ov a { grid-template-columns: minmax(0, 1fr) auto; }
@@ -99,7 +81,6 @@ svg.sp line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-s
 <section class="sec" data-c="say"><h2>总览 <small id="line"></small></h2><div class="card"><div class="ov" id="ov"></div>
   <div class="key"><span class="pips"><s class="busy"></s>跑着作业</span><span class="pips"><s></s>空闲</span><span class="pips"><s class="use"></s>没有作业，但核被占着</span><span class="pips"><s class="own"></s>留作专用</span><span class="pips"><s class="off"></s>容器停了</span></div></div>
 </section>
-<section class="sec" data-c="ci" id="ci-sec" hidden><h2>持续集成 <small id="ci-line"></small></h2><div class="ci" id="ci"></div></section>
 <div id="machines"></div>
 </div>
 <script>
@@ -236,46 +217,6 @@ svg.sp line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-s
     $("alerts").innerHTML = !all.length ? "" :
       `<table class="t">${head(["机器", "什么", "情况", "从"])}${all.map((a) => row([esc(a.machine), `<span class="v off">${esc(a.what)}</span>`, esc(a.text), ago(a.since)])).join("")}</table>`;
   }
-  // What `ci` knows: a line a repository, then what fails and did not at the run before, then the rest.
-  const since = (t) => span(Date.now() / 1000 - t) + "前";
-  function ciRepo([name, r]) {
-    const [cls, word] = { green: ["ok", "绿"], red: ["bad", "红"], none: ["no", "还没跑过"] }[r.state], list = (xs) => xs.map(([p, b, w]) => `<li>${esc(p)}：<span class="mono">${esc(b)}</span>${w ? `<span class="dim">，${esc(w)} 在管</span>` : ""}</li>`).join("");
-    const parts = Object.entries(r.parts), fold = (key, title, body) => body ? `<details class="more" data-k="ci-${esc(name)}-${key}"><summary>${title}</summary>${body}</details>` : "";
-    const open = parts.filter(([, x]) => x.state === "open").map(([p, x]) => `<span class="no">${esc(p)} 未完：${esc((x.with || []).join(" "))}</span>`).join("");
-    return `<div class="run"><div class="what"><b>${esc(name)}</b><span class="st"><span class="${cls}">${word}${r.since ? " " + span(Date.now() / 1000 - r.since) : ""}</span>${r.busy ? '<span class="go">在跑</span>' : ""}${open}</span><span class="r mono">${esc(r.commit)}</span></div>
-      ${r.new.length ? `<ul class="new">${list(r.new)}</ul>` : ""}
-      ${fold("known", `上次就有的失败 ${r.known.length} 个`, r.known.length && `<ul>${list(r.known)}</ul>`)}${fold("flaky", `时好时坏 ${r.flaky.length} 个`, r.flaky.length && `<ul>${list(r.flaky)}</ul>`)}
-      ${fold("parts", "各阶段", parts.length && `<div class="st">${parts.map(([p, x]) => `<span class="${{ ok: "ok", fail: "bad", flaky: "flaky" }[x.state] || "no"}" title="${esc(x.job)}">${esc(p)} ${x.state === "skip" ? "不适用" : x.state === "open" ? "未完 " + esc((x.with || []).join(" ")) : span(x.secs)}</span>`).join("")}</div>
-        ${parts.filter(([, x]) => (x.with || []).length).map(([p, x]) => `<div class="dim mono" style="font-size:12px">${esc(p)}：${esc(x.with.join(" "))}</div>`).join("")}
-        ${parts.filter(([, x]) => x.tail.length).map(([p, x]) => fold("log-" + esc(p), `${esc(p)} 的最后几行`, `<pre>${esc(x.tail.join("\n"))}</pre>`)).join("")}`)}</div>`;
-  }
-  // How much of the pool works, a machine at a time, and what waits for room: ci's jobs and flow's queue.
-  const cpus = (spec) => String(spec || "").split(",").reduce((n, p) => { const [a, b] = p.split("-"); return p ? n + (b === undefined ? 1 : b - a + 1) : n; }, 0);
-  function pool(machines, c) {
-    const rows = (machines || []).filter((m) => m.conf.auto && m.conf.pool).map((m) => {
-      const all = cpus(m.conf.pool.cpus), p = (m.beat || {}).pool, gone = !m.beat || secs(m.beat.at) > 300;
-      return { name: m.name, all, used: gone || !p ? null : p.used_threads };
-    });
-    if (!rows.length) return "";
-    const known = rows.filter((r) => r.used != null), sum = (k) => known.reduce((n, r) => n + r[k], 0);
-    const queue = (machines || []).flatMap((m) => (m.beat || {}).queue || []), due = Object.values((c || {}).jobs || {}).filter((j) => j.due && !j.phase).length;
-    const oldest = queue.length ? Math.min(...queue.map((q) => q.at)) : 0;
-    return `<p style="margin:0;font-size:13px">在用线程 <b>${sum("used")} / ${sum("all")}</b>：${rows.map((r) => r.used == null ? `<span class="stale">${esc(r.name)} 没有心跳</span>` : `${esc(r.name)} ${r.used}/${r.all}`).join("，")}。在等：排队的作业 ${queue.length} 个${queue.length ? `（要 ${queue.reduce((n, q) => n + q.threads, 0)} 线程，最久 ${span(Date.now() / 1000 - oldest)}）` : ""}，CI 的 ${due} 个</p>`;
-  }
-  function ci(c, machines) {
-    $("ci-sec").hidden = !(c && c.repos);
-    if (!c || !c.repos) return;
-    const jobs = Object.entries(c.jobs), late = Date.now() / 1000 - c.at > 900;
-    $("ci-line").innerHTML = `${jobs.filter(([, j]) => j.phase).length} 个作业在跑，${jobs.filter(([, j]) => j.due).length} 个在等${late ? ` · <span class="stale">停在 ${since(c.at)}</span>` : ""}`;
-    const g = ((c.jobs[c.round] || {}).green) || null, t = g && new Date(g.at * 1000);
-    const green = !c.round ? "" : `<p style="margin:0;font-size:13px">推送轮上次全绿：${g ? `<b>${t.getMonth() + 1}-${t.getDate()} ${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}</b>，${since(g.at)} <span class="dim mono">${Object.entries(g.commits).map(([r, x]) => `${esc(r)} ${esc(x.slice(0, 9))}`).join(" ")}</span>` : "还没有过"}</p>`;
-    const notes = (c.notes || []).map((t) => `<p class="stale" style="margin:0;font-size:13px">${esc(t)}</p>`).join("");
-    const errors = Object.entries(c.errors || {}).map(([k, e]) => `<p class="stale" style="margin:0;font-size:13px">${esc(k)}：${esc(e.text)}（${since(e.at)}起）</p>`).join("");
-    const rows = jobs.map(([n, j]) => row([esc(n) + (j.long ? ' <span class="dim">长</span>' : ""), j.phase ? `${j.phase === "fetch" ? "取依赖" : "在跑"} ${span(Date.now() / 1000 - j.began)}，${esc(j.where)}` : j.due ? `等空位${j.why ? "：" + esc(j.why) : ""}` : '<span class="dim">没有新提交</span>',
-      j.last ? `${span(j.last.secs)}，${esc(j.last.where)}，${since(j.last.at)}` : "-"])).join("");
-    $("ci").innerHTML = `${pool(machines, c)}${green}${notes}${errors}<div class="card" data-c="ci-repos">${Object.entries(c.repos).map(ciRepo).join("")}</div>
-      <details class="more" data-k="ci-jobs"><summary>作业</summary><div class="card scroll"><table class="t">${head(["作业", "现在", "上次用时"])}${rows}</table></div></details>`;
-  }
   function render(s) {
     const ms = s.machines, live = ms.filter((m) => m.beat && secs(m.beat.at) <= 200);
     let free = 0, total = 0, running = 0;
@@ -292,7 +233,6 @@ svg.sp line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-s
     $("ov").innerHTML = '<div class="hd"><span>机器</span><span>槽位</span><span>CPU（忙线程）</span><span>内存</span><span></span></div>' + ms.map(overview).join("");
     const open = new Set([...document.querySelectorAll("details[open][data-k]")].map((d) => d.dataset.k));   // the page is drawn again every 30 s
     // Machines at work first; those without a heartbeat are in the overview already.
-    ci(s.ci, s.machines);
     const rank = (m) => (m.beat.slots || []).some((x) => x.job) ? 0 : 1;
     $("machines").innerHTML = ms.filter((m) => m.beat && secs(m.beat.at) <= 200).sort((x, y) => rank(x) - rank(y)).map(machine).join("");
     document.querySelectorAll("details[data-k]").forEach((d) => { d.open = open.has(d.dataset.k); });
