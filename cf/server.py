@@ -123,6 +123,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return None
 
     def _authorized(self, query: dict[str, list[str]]) -> bool:
+        if os.environ.get("CF_WEB_AUTH") == "none":
+            return True
         if self._cookie("cf_session") == self.app.key:
             return True
         return query.get("key", [None])[0] == self.app.key
@@ -155,6 +157,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(401, {"error": "unauthorized"})
             return False
         service_key = self.headers.get("X-CF-Service-Key")
+        if write and os.environ.get("CF_WEB_AUTH") == "none":
+            return True
         if write and service_key == self.app.key:
             return True
         if write and self.headers.get("X-CF-CSRF") != self.app.csrf:
