@@ -32,8 +32,19 @@ def json_value(value: str | None, default: Any = None) -> Any:
         return default
 
 
+TERMINAL_STATUSES = {
+    "passed",
+    "code_failed",
+    "infra_failed",
+    "cancelled",
+    "stopped",
+    "unverified",
+    "agent_exhausted",
+}
+
+
 class Store:
-    """SQLite control plane for CurryFlow runs and durable commands."""
+    """SQLite control plane for CurryFlow runs, rounds, and durable commands."""
 
     def __init__(self, path: str | os.PathLike[str] | None = None):
         root = Path(os.environ.get("CF_HOME", Path.home() / ".local/state/curryflow"))
@@ -57,6 +68,10 @@ class Store:
                 self.conn.execute("ALTER TABLE runs ADD COLUMN executor TEXT NOT NULL DEFAULT 'local'")
             if "project" not in cols:
                 self.conn.execute("ALTER TABLE runs ADD COLUMN project TEXT")
+            if "config_json" not in cols:
+                self.conn.execute("ALTER TABLE runs ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'")
+            if "summary_json" not in cols:
+                self.conn.execute("ALTER TABLE runs ADD COLUMN summary_json TEXT NOT NULL DEFAULT '{}'")
 
     def close(self) -> None:
         with self._lock:
@@ -66,6 +81,11 @@ class Store:
         with self._lock, self.conn:
             self.conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS revision_sets (
                     id TEXT PRIMARY KEY,
                     source_ref TEXT NOT NULL,
@@ -85,6 +105,8 @@ class Store:
                     cwd TEXT NOT NULL,
                     command_json TEXT NOT NULL,
                     budget_json TEXT NOT NULL,
+                    config_json TEXT NOT NULL DEFAULT '{}',
+                    summary_json TEXT NOT NULL DEFAULT '{}',
                     status TEXT NOT NULL,
                     version INTEGER NOT NULL DEFAULT 0,
                     error TEXT,
@@ -122,6 +144,25 @@ class Store:
                     ended_at REAL,
                     exit_code INTEGER
                 );
+                CREATE TABLE IF NOT EXISTS rounds (
+                    id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL REFERENCES runs(id),
+                    round_no INTEGER NOT NULL,
+                    role TEXT NOT NULL,
+                    agent TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    verdict TEXT,
+                    commit_sha TEXT,
+                    archive_branch TEXT,
+                    summary TEXT,
+                    metrics_json TEXT NOT NULL DEFAULT '{}',
+                    feedback TEXT,
+                    timed_out INTEGER NOT NULL DEFAULT 0,
+                    artifacts_json TEXT NOT NULL DEFAULT '{}',
+                    started_at REAL,
+                    ended_at REAL,
+                    UNIQUE(run_id, round_no)
+                );
                 CREATE TABLE IF NOT EXISTS commands (
                     id TEXT PRIMARY KEY,
                     idempotency_key TEXT NOT NULL UNIQUE,
@@ -155,6 +196,7 @@ class Store:
                 CREATE INDEX IF NOT EXISTS events_run_idx ON events(run_id, seq);
                 CREATE INDEX IF NOT EXISTS events_created_idx ON events(created_at);
                 CREATE INDEX IF NOT EXISTS runs_updated_idx ON runs(updated_at DESC);
+                CREATE INDEX IF NOT EXISTS rounds_run_idx ON rounds(run_id, round_no);
                 CREATE INDEX IF NOT EXISTS commands_status_idx ON commands(status, created_at);
                 """
             )
@@ -163,13 +205,66 @@ class Store:
         if row is None:
             return None
         result = dict(row)
-        for key in ("resolved_json", "command_json", "budget_json", "requested_json", "actual_json", "argv_json", "detail_json", "payload_json", "result_json", "data_json"):
+        for key in (
+            "resolved_json",
+            "command_json",
+            "budget_json",
+            "config_json",
+            "summary_json",
+            "requested_json",
+            "actual_json",
+            "argv_json",
+            "detail_json",
+            "metrics_json",
+            "artifacts_json",
+            "payload_json",
+            "result_json",
+            "data_json",
+            "value_json",
+        ):
             if key in result:
-                result[key.removesuffix("_json")] = json_value(result.pop(key), {})
+                result[key[:-5]] = json_value(result.pop(key), {})
+        if "timed_out" in result:
+            result["timed_out"] = bool(result["timed_out"])
         return result
 
-    def append_event(self, event_type: str, *, run_id: str | None = None, attempt_id: str | None = None,
-                     step_id: str | None = None, data: Any = None) -> int:
+    def get_meta(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            row = self.conn.execute("SELECT value_json FROM meta WHERE key=?", (key,)).fetchone()
+            if row is None:
+                return default
+            return json_value(row["value_json"], default)
+
+    def set_meta(self, key: str, value: Any) -> None:
+        with self._lock, self.conn:
+            self.conn.execute(
+                "INSERT INTO meta(key,value_json,updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+                (key, json_text(value), now()),
+            )
+
+    def reset_history(self, *, reconcile_since: float | None = None) -> dict[str, Any]:
+        ts = now() if reconcile_since is None else float(reconcile_since)
+        with self._lock, self.conn:
+            for table in ("rounds", "steps", "attempts", "commands", "events", "runs", "revision_sets"):
+                self.conn.execute(f"DELETE FROM {table}")
+            self.conn.execute(
+                "INSERT INTO meta(key,value_json,updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+                ("reconcile_since", json_text(ts), now()),
+            )
+        self.add_audit("system", "reset_history", None, {"reconcile_since": ts})
+        return {"reconcile_since": ts}
+
+    def append_event(
+        self,
+        event_type: str,
+        *,
+        run_id: str | None = None,
+        attempt_id: str | None = None,
+        step_id: str | None = None,
+        data: Any = None,
+    ) -> int:
         with self._lock, self.conn:
             cur = self.conn.execute(
                 "INSERT INTO events(event_type,run_id,attempt_id,step_id,data_json,created_at) VALUES(?,?,?,?,?,?)",
@@ -197,74 +292,153 @@ class Store:
         with self._lock:
             return self._row(self.conn.execute("SELECT * FROM revision_sets WHERE id=?", (revision_id,)).fetchone())
 
-    def create_run(self, *, kind: str, flow: str | None, task: str | None, source_ref: str,
-                   revision_set_id: str | None, cwd: str, command: list[str], budget: dict[str, Any] | None = None,
-                   parent_run_id: str | None = None, status: str = "queued", executor: str = "local",
-                   project: str | None = None, run_id: str | None = None) -> str:
-        rid = run_id or ("RUN-" + time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(3))
+    def create_run(
+        self,
+        *,
+        kind: str,
+        flow: str | None,
+        task: str | None,
+        source_ref: str,
+        revision_set_id: str | None,
+        cwd: str,
+        command: list[str],
+        budget: dict[str, Any] | None = None,
+        config: dict[str, Any] | None = None,
+        summary: dict[str, Any] | None = None,
+        parent_run_id: str | None = None,
+        status: str = "queued",
+        executor: str = "local",
+        project: str | None = None,
+        run_id: str | None = None,
+    ) -> str:
+        prefix = {"rlcr": "RLCR", "relay": "RELAY", "flow-job": "JOB"}.get(kind, "RUN")
+        rid = run_id or (prefix + "-" + time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(3))
         ts = now()
         with self._lock, self.conn:
             self.conn.execute(
-                "INSERT INTO runs(id,parent_run_id,revision_set_id,kind,flow,task,executor,project,source_ref,cwd,command_json,budget_json,status,version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (rid, parent_run_id, revision_set_id, kind, flow, task, executor, project, source_ref, cwd, json_text(command), json_text(budget or {}), status, 0, ts, ts),
+                "INSERT INTO runs(id,parent_run_id,revision_set_id,kind,flow,task,executor,project,source_ref,cwd,"
+                "command_json,budget_json,config_json,summary_json,status,version,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    rid,
+                    parent_run_id,
+                    revision_set_id,
+                    kind,
+                    flow,
+                    task,
+                    executor,
+                    project,
+                    source_ref,
+                    cwd,
+                    json_text(command),
+                    json_text(budget or {}),
+                    json_text(config or {}),
+                    json_text(summary or {}),
+                    status,
+                    0,
+                    ts,
+                    ts,
+                ),
             )
-        self.append_event("run_created", run_id=rid, data={"status": status, "source_ref": source_ref, "kind": kind})
+        self.append_event("run_created", run_id=rid, data={"status": status, "source_ref": source_ref, "kind": kind, "flow": flow})
         return rid
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         with self._lock:
             return self._row(self.conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
 
-    def list_runs(self, limit: int = 100, status: str | None = None) -> list[dict[str, Any]]:
+    def list_runs(self, limit: int = 100, status: str | None = None, kind: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
+            clauses: list[str] = []
+            params: list[Any] = []
             if status:
-                rows = self.conn.execute("SELECT * FROM runs WHERE status=? ORDER BY updated_at DESC LIMIT ?", (status, limit)).fetchall()
-            else:
-                rows = self.conn.execute("SELECT * FROM runs ORDER BY updated_at DESC LIMIT ?", (limit,)).fetchall()
+                clauses.append("status=?")
+                params.append(status)
+            if kind:
+                clauses.append("kind=?")
+                params.append(kind)
+            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            params.append(limit)
+            rows = self.conn.execute(f"SELECT * FROM runs {where} ORDER BY updated_at DESC LIMIT ?", params).fetchall()
             return [self._row(row) for row in rows if row]
 
     def run_counts(self) -> dict[str, int]:
-        """Return counts for every run status without the list endpoint's display limit."""
         with self._lock:
             rows = self.conn.execute("SELECT status, COUNT(*) AS count FROM runs GROUP BY status").fetchall()
             return {str(row["status"]): int(row["count"]) for row in rows}
 
-    def set_run_times(self, run_id: str, *, created_at: float | None = None, updated_at: float | None = None,
-                      ended_at: float | None = None) -> None:
+    def set_run_times(
+        self,
+        run_id: str,
+        *,
+        created_at: float | None = None,
+        updated_at: float | None = None,
+        ended_at: float | None = None,
+    ) -> None:
         fields = []
         values: list[Any] = []
         if created_at is not None:
-            fields.append("created_at=?"); values.append(created_at)
+            fields.append("created_at=?")
+            values.append(created_at)
         if updated_at is not None:
-            fields.append("updated_at=?"); values.append(updated_at)
+            fields.append("updated_at=?")
+            values.append(updated_at)
         if ended_at is not None:
-            fields.append("ended_at=?"); values.append(ended_at)
+            fields.append("ended_at=?")
+            values.append(ended_at)
         if not fields:
             return
         values.append(run_id)
         with self._lock, self.conn:
             self.conn.execute(f"UPDATE runs SET {','.join(fields)} WHERE id=?", values)
 
-    def update_run(self, run_id: str, *, status: str | None = None, error: str | None = None,
-                   expected_version: int | None = None) -> dict[str, Any]:
+    def update_run(
+        self,
+        run_id: str,
+        *,
+        status: str | None = None,
+        error: str | None = None,
+        clear_error: bool = False,
+        config: dict[str, Any] | None = None,
+        summary: dict[str, Any] | None = None,
+        merge_summary: dict[str, Any] | None = None,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
         with self._lock, self.conn:
-            row = self.conn.execute("SELECT version,status FROM runs WHERE id=?", (run_id,)).fetchone()
+            row = self.conn.execute("SELECT version,status,error,config_json,summary_json FROM runs WHERE id=?", (run_id,)).fetchone()
             if row is None:
                 raise KeyError(run_id)
             if expected_version is not None and int(row["version"]) != expected_version:
                 raise ValueError(f"version conflict for {run_id}: expected {expected_version}, got {row['version']}")
             ts = now()
-            ended = ts if status in {"passed", "code_failed", "infra_failed", "cancelled", "stopped", "unverified"} else None
             new_status = status or row["status"]
+            ended = ts if status in TERMINAL_STATUSES else None
+            new_error = None if clear_error else (error if error is not None else row["error"])
+            new_config = json_value(row["config_json"], {}) if config is None else config
+            cur_summary = json_value(row["summary_json"], {})
+            if summary is not None:
+                new_summary = summary
+            elif merge_summary is not None:
+                new_summary = {**cur_summary, **merge_summary}
+            else:
+                new_summary = cur_summary
             self.conn.execute(
-                "UPDATE runs SET status=?,error=COALESCE(?,error),version=version+1,updated_at=?,ended_at=COALESCE(?,ended_at) WHERE id=?",
-                (new_status, error, ts, ended, run_id),
+                "UPDATE runs SET status=?,error=?,config_json=?,summary_json=?,version=version+1,updated_at=?,"
+                "ended_at=CASE WHEN ? IS NOT NULL THEN ? ELSE ended_at END WHERE id=?",
+                (new_status, new_error, json_text(new_config), json_text(new_summary), ts, ended, ended, run_id),
             )
-        self.append_event("run_status", run_id=run_id, data={"status": new_status, "error": error})
+        self.append_event("run_status", run_id=run_id, data={"status": new_status, "error": new_error, "summary": new_summary})
         return self.get_run(run_id) or {}
 
-    def create_attempt(self, run_id: str, *, requested: dict[str, Any] | None = None, machine: str | None = None,
-                       slot: str | None = None, reason: str | None = None) -> dict[str, Any]:
+    def create_attempt(
+        self,
+        run_id: str,
+        *,
+        requested: dict[str, Any] | None = None,
+        machine: str | None = None,
+        slot: str | None = None,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
         with self._lock, self.conn:
             n = int(self.conn.execute("SELECT COALESCE(MAX(attempt_no),0)+1 FROM attempts WHERE run_id=?", (run_id,)).fetchone()[0])
             aid = "ATT-" + secrets.token_hex(5)
@@ -287,7 +461,7 @@ class Store:
             if key not in allowed:
                 continue
             updates.append(f"{key}=?")
-            values.append(json_text(value) if key in {"actual_json"} else value)
+            values.append(json_text(value) if key == "actual_json" else value)
         if not updates:
             return self.get_attempt(attempt_id) or {}
         values.append(attempt_id)
@@ -297,9 +471,19 @@ class Store:
         self.append_event("attempt_updated", run_id=attempt.get("run_id"), attempt_id=attempt_id, data=attempt)
         return attempt
 
-    def create_step(self, run_id: str, *, attempt_id: str | None, name: str, step_type: str,
-                    argv: list[str], display_cmd: str, parent_step_id: str | None = None,
-                    detail: dict[str, Any] | None = None, status: str = "queued") -> str:
+    def create_step(
+        self,
+        run_id: str,
+        *,
+        attempt_id: str | None,
+        name: str,
+        step_type: str,
+        argv: list[str],
+        display_cmd: str,
+        parent_step_id: str | None = None,
+        detail: dict[str, Any] | None = None,
+        status: str = "queued",
+    ) -> str:
         sid = "STEP-" + secrets.token_hex(5)
         with self._lock, self.conn:
             self.conn.execute(
@@ -310,7 +494,7 @@ class Store:
         return sid
 
     def update_step(self, step_id: str, **fields: Any) -> dict[str, Any]:
-        allowed = {"status", "detail_json", "started_at", "ended_at", "exit_code"}
+        allowed = {"status", "detail_json", "started_at", "ended_at", "exit_code", "display_cmd"}
         updates, values = [], []
         for key, value in fields.items():
             if key not in allowed:
@@ -340,8 +524,102 @@ class Store:
             rows = self.conn.execute("SELECT * FROM attempts WHERE run_id=? ORDER BY attempt_no", (run_id,)).fetchall()
             return [self._row(row) for row in rows if row]
 
-    def submit_command(self, action: str, *, run_id: str | None, payload: dict[str, Any] | None,
-                       idempotency_key: str, expected_version: int | None = None) -> dict[str, Any]:
+    def upsert_round(
+        self,
+        run_id: str,
+        round_no: int,
+        *,
+        role: str,
+        agent: str,
+        status: str,
+        verdict: str | None = None,
+        commit_sha: str | None = None,
+        archive_branch: str | None = None,
+        summary: str | None = None,
+        metrics: dict[str, Any] | None = None,
+        feedback: str | None = None,
+        timed_out: bool = False,
+        artifacts: dict[str, Any] | None = None,
+        started_at: float | None = None,
+        ended_at: float | None = None,
+    ) -> dict[str, Any]:
+        with self._lock, self.conn:
+            existing = self.conn.execute("SELECT * FROM rounds WHERE run_id=? AND round_no=?", (run_id, round_no)).fetchone()
+            if existing is None:
+                rid = "RND-" + secrets.token_hex(5)
+                self.conn.execute(
+                    "INSERT INTO rounds(id,run_id,round_no,role,agent,status,verdict,commit_sha,archive_branch,"
+                    "summary,metrics_json,feedback,timed_out,artifacts_json,started_at,ended_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        rid,
+                        run_id,
+                        round_no,
+                        role,
+                        agent,
+                        status,
+                        verdict,
+                        commit_sha,
+                        archive_branch,
+                        summary,
+                        json_text(metrics or {}),
+                        feedback,
+                        1 if timed_out else 0,
+                        json_text(artifacts or {}),
+                        started_at or now(),
+                        ended_at,
+                    ),
+                )
+            else:
+                old = self._row(existing) or {}
+                merged_metrics = {**(old.get("metrics") or {}), **(metrics or {})}
+                merged_artifacts = {**(old.get("artifacts") or {}), **(artifacts or {})}
+                self.conn.execute(
+                    "UPDATE rounds SET role=?,agent=?,status=?,verdict=COALESCE(?,verdict),"
+                    "commit_sha=COALESCE(?,commit_sha),archive_branch=COALESCE(?,archive_branch),"
+                    "summary=COALESCE(?,summary),metrics_json=?,feedback=COALESCE(?,feedback),"
+                    "timed_out=?,artifacts_json=?,started_at=COALESCE(?,started_at),ended_at=COALESCE(?,ended_at) "
+                    "WHERE run_id=? AND round_no=?",
+                    (
+                        role or old.get("role"),
+                        agent or old.get("agent"),
+                        status,
+                        verdict,
+                        commit_sha,
+                        archive_branch,
+                        summary,
+                        json_text(merged_metrics),
+                        feedback,
+                        1 if (timed_out or old.get("timed_out")) else 0,
+                        json_text(merged_artifacts),
+                        started_at,
+                        ended_at,
+                        run_id,
+                        round_no,
+                    ),
+                )
+        row_out = self.get_round(run_id, round_no) or {}
+        self.append_event("round_updated", run_id=run_id, data={"round_no": round_no, "status": status, "verdict": row_out.get("verdict")})
+        return row_out
+
+    def get_round(self, run_id: str, round_no: int) -> dict[str, Any] | None:
+        with self._lock:
+            return self._row(self.conn.execute("SELECT * FROM rounds WHERE run_id=? AND round_no=?", (run_id, round_no)).fetchone())
+
+    def list_rounds(self, run_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM rounds WHERE run_id=? ORDER BY round_no ASC", (run_id,)).fetchall()
+            return [self._row(row) for row in rows if row]
+
+    def submit_command(
+        self,
+        action: str,
+        *,
+        run_id: str | None,
+        payload: dict[str, Any] | None,
+        idempotency_key: str,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
         with self._lock, self.conn:
             existing = self.conn.execute("SELECT * FROM commands WHERE idempotency_key=?", (idempotency_key,)).fetchone()
             if existing:
@@ -374,7 +652,6 @@ class Store:
         command = self.get_command(command_id) or {}
         self.append_event("command_finished", run_id=command.get("run_id"), data={"command_id": command_id, "status": status, "result": result or {}})
         return command
-
 
     def list_audit(self, limit: int = 200) -> list[dict[str, Any]]:
         with self._lock:

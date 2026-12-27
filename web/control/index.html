@@ -1,31 +1,1422 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CurryFlow Control</title>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0A1428">
+<title>CurryFlow Control</title>
 <style>
-:root{color-scheme:light;--background:#FFFFFF;--foreground:#0B1430;--card:#FFFFFF;--card-foreground:#0B1430;--secondary:#F4F6FA;--secondary-foreground:#4A5675;--muted-foreground:#7A859E;--border:#E3E8F1;--primary:#1D428A;--primary-foreground:#FFFFFF;--accent:#EBF0F9;--accent-foreground:#0B1430;--destructive:#D64545;--chart-1:#1D428A;--chart-2:#FFC72C;--chart-3:#D64545;--radius:12px}*{box-sizing:border-box}body{margin:0;background:var(--background,#fff);color:var(--foreground,#171717);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}header{display:flex;box-shadow:0 2px 12px rgba(11,20,48,.06);justify-content:space-between;gap:16px;align-items:center;padding:16px 20px;border-bottom:1px solid var(--border,#e5e7eb);position:sticky;top:0;background:color-mix(in srgb,var(--background,#fff) 94%,transparent);backdrop-filter:blur(8px);z-index:2}h1{font-size:21px;margin:0}h2{font-size:18px;margin:0 0 12px}h3{font-size:14px;margin:0 0 5px}main{padding:18px 20px}.tabs{display:flex;gap:7px;flex-wrap:wrap}.tab,.btn{border:1px solid var(--border,#e5e7eb);border-radius:8px;background:var(--card,#fff);color:var(--foreground,#171717);padding:7px 10px;cursor:pointer}.tab.active,.btn.primary{background:var(--primary,#1D428A);color:var(--primary-foreground,#FFFFFF);border-color:var(--primary,#2563eb)}.btn.danger{color:var(--destructive,#b91c1c)}.view{display:none}.view.active{display:block}.grid{display:grid;gap:12px}.stats{grid-template-columns:repeat(auto-fit,minmax(160px,1fr));margin-bottom:16px}.card{border:1px solid var(--border,#e5e7eb);border-radius:12px;padding:14px;background:var(--card,#fff)}.soft{background:var(--secondary,#f8fafc)}.muted{color:var(--muted-foreground,#6b7280)}.metric{font-size:26px;font-weight:700}.run-list{display:grid;gap:9px}.run{display:grid;grid-template-columns:1fr auto;gap:12px;align-items:center;cursor:pointer}.run:hover{border-color:var(--ring,#2563eb)}.run-last{margin-top:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:80ch}.status{display:inline-flex;padding:3px 8px;border-radius:999px;background:var(--secondary,#f3f4f6);font-size:11px}.status.running{background:#dbeafe;color:#1d4ed8}.status.passed{background:#dcfce7;color:#15803d}.status.failed,.status.code_failed{background:#fee2e2;color:#b91c1c}.status.cancelled{background:#fef3c7;color:#92400e}.actions{display:flex;gap:7px;flex-wrap:wrap}.form{display:grid;gap:9px;max-width:720px}.form label{display:grid;gap:4px;color:var(--muted-foreground,#6b7280);font-size:12px}.form input,.form textarea,.form select{border:1px solid var(--border,#e5e7eb);border-radius:8px;background:var(--background,#fff);color:var(--foreground,#171717);padding:8px;font:inherit}.form textarea{min-height:80px}.detail-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}.step{display:grid;grid-template-columns:100px 1fr auto;gap:10px;align-items:start;padding:10px 0;border-top:1px solid var(--border,#e5e7eb)}pre{white-space:pre-wrap;word-break:break-word;background:var(--popover,#111827);color:var(--popover-foreground,#fff);border-radius:8px;padding:10px;font:12px/1.45 ui-monospace,monospace}.notice{padding:10px 12px;border-radius:8px;background:var(--secondary,#f8fafc);margin-bottom:12px}.mono{font-family:ui-monospace,monospace;font-size:12px}@media(max-width:700px){header{align-items:flex-start;flex-direction:column}.run{grid-template-columns:1fr}.step{grid-template-columns:1fr}}
-</style></head><body><header><div><h1>CurryFlow Control</h1><div class="muted">daemon control plane · <span id="live">connecting</span></div></div><div class="tabs"><button class="tab active" data-view="dashboard">Dashboard</button><button class="tab" data-view="runs">Runs</button><button class="tab" data-view="start">Start</button><button class="tab" data-view="queue">Queue</button><button class="tab" data-view="machines">Machines</button><button class="tab" data-view="agents">Agents</button><button class="tab" data-view="audit">Audit</button></div></header><main>
-<section class="view active" id="dashboard"><div class="grid stats"><div class="card"><div class="muted">总运行（全部）</div><div class="metric" id="n-total">-</div></div><div class="card"><div class="muted">运行中</div><div class="metric" id="n-running">-</div></div><div class="card"><div class="muted">成功</div><div class="metric" id="n-passed">-</div></div><div class="card"><div class="muted">失败/异常</div><div class="metric" id="n-failed">-</div></div><div class="card"><div class="muted">取消/其他</div><div class="metric" id="n-other">-</div></div></div><div class="notice">统计卡片覆盖控制面保存的全部运行，列表展示最近 100 条。</div><div class="grid" id="recent"></div></section>
-<section class="view" id="runs"><div class="card"><h2>Runs</h2><div class="run-list" id="runs-list"></div></div></section>
-<section class="view" id="start"><div class="card"><h2>启动 Flow / Run</h2><div class="notice">当前版本支持本机命令、机器池 Flow 和 Agent Flow。</div><form class="form" id="start-form"><label>source 引用<input name="source_ref" value="here" placeholder="main / latest-green / release:v0.4.12 / run:RUN-..."></label><label>工作目录<input name="cwd" value="."></label><label>命令<textarea name="command" required placeholder="例如 python3 -m pytest"></textarea></label><label>Flow<select name="flow"><option value="shell">shell</option><option value="agent-flow">agent-flow</option></select></label><label>kind<select name="kind"><option>manual</option><option>agent-flow</option></select></label><label>执行器<select name="executor"><option value="local">本机</option><option value="flow">机器池 flow</option></select></label><label>项目名<input name="project" placeholder="机器池 project 名称"></label><button class="btn primary">启动</button></form></div></section>
-<section class="view" id="queue"><div class="card"><h2>Queue</h2><div id="queue-list" class="run-list"></div></div></section>
-<section class="view" id="machines"><div class="card"><h2>Machines</h2><div id="machines-list" class="run-list"></div></div></section>
-<section class="view" id="agents"><div class="card"><h2>Agents</h2><div id="agents-list" class="run-list"></div></div></section>
-<section class="view" id="audit"><div class="card"><h2>Audit</h2><pre id="audit-list"></pre></div></section>
-<section class="view" id="detail"><div id="detail-body"></div></section>
-</main><script>
-const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];let runs=[];let runCounts={};let runTotal=0;let lastSeq=0;
-function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-async function api(path,opt){const r=await fetch('/api/v1/'+path,opt);const d=await r.json();if(!r.ok)throw new Error(d.error||r.statusText);return d}
-function status(s){return '<span class="status '+esc(s)+'">'+esc(s)+'</span>'}
-function duration(seconds){seconds=Math.max(0,Math.floor(Number(seconds)||0));if(seconds<60)return seconds+'秒';const m=Math.floor(seconds/60),s=seconds%60;if(m<60)return m+'分'+String(s).padStart(2,'0')+'秒';const h=Math.floor(m/60),mm=m%60;return h+'小时'+String(mm).padStart(2,'0')+'分'}
-function flowSummary(r){const step=(r.steps||[])[0]||{},d=step.detail||{};if(r.kind!=='flow-external')return {title:(r.command||[]).join(' '),meta:'',last:''};const title=d.summary||(r.command||[])[0]||'flow job';const start=Number(d.started_at||step.started_at||r.created_at||0);const end=Number(d.ended_at||step.ended_at||r.ended_at||(r.status==='running'?Date.now()/1000:0));const meta=[r.project,[d.machine,d.slot].filter(Boolean).join(' / '),start?duration(end-start):''].filter(Boolean).join(' · ');return {title,meta,last:d.last||''}}
-function render(){const c=runCounts;const failed=(c.code_failed||0)+(c.infra_failed||0)+(c.agent_exhausted||0);const known=(c.running||0)+(c.passed||0)+failed;const other=Math.max(0,runTotal-known);$('#n-total').textContent=runTotal;$('#n-running').textContent=c.running||0;$('#n-passed').textContent=c.passed||0;$('#n-failed').textContent=failed;$('#n-other').textContent=other;const html=runs.slice(0,20).map(r=>{const x=flowSummary(r);return '<div class="card run" data-id="'+esc(r.id)+'"><div><h3>'+esc(r.id)+' '+status(r.status)+'</h3><div class="muted">'+esc(r.kind)+' · '+esc(r.source_ref)+' · '+esc(r.cwd)+(x.meta?' · '+esc(x.meta):'')+'</div><div class="mono">'+esc(x.title)+'</div>'+(x.last?'<div class="run-last muted">最后进度 · '+esc(x.last)+'</div>':'')+'</div><div class="muted">'+(r.kind==='flow-external'?esc(x.meta||''):new Date((r.updated_at||0)*1000).toLocaleString())+'</div></div>'}).join('');$('#recent').innerHTML=html||'<div class="card muted">暂无运行</div>';$('#runs-list').innerHTML=html||'<div class="muted">暂无运行</div>';$$('.run').forEach(x=>x.onclick=()=>openRun(x.dataset.id))}
-async function refresh(){try{const d=await api('runs?limit=100');runs=d.runs||[];runCounts=d.counts||{};runTotal=Number(d.total||runs.length);render();$('#live').textContent='connected'}catch(e){$('#live').textContent='error '+e.message}}
-async function openRun(id){const r=await api('runs/'+encodeURIComponent(id));const x=flowSummary(r),step=(r.steps||[])[0]||{},d=step.detail||{};const commandBlock=r.kind==='flow-external'?'<details><summary>展开原始命令</summary><pre>'+esc(d.raw_cmd||(r.command||[]).join(' '))+'</pre></details>':'<pre>'+esc((r.command||[]).join(' '))+'</pre>';const externalMeta=r.kind==='flow-external'?'<div><b>机器 / 槽位</b><p class="muted">'+esc([d.machine,d.slot].filter(Boolean).join(' / ')||'-')+'</p></div><div><b>阶段</b><p class="muted">'+esc([d.phase,d.job].filter(Boolean).join(' / ')||'-')+'</p></div><div><b>已运行</b><p class="muted">'+esc(x.meta.split(' · ').pop()||'-')+'</p></div><div><b>最后进度</b><p class="muted">'+esc(d.last||'-')+'</p></div>':'';$('#detail-body').innerHTML='<div class="card"><div class="actions"><button class="btn" onclick="showView(\'runs\')">返回</button>'+((r.status==='running'||r.status==='queued')?'<button class="btn danger" onclick="command(\''+esc(id)+'\',\'stop\')">停止</button>':'')+((['code_failed','infra_failed','agent_exhausted','cancelled','stopped'].includes(r.status))?'<button class="btn" onclick="command(\''+esc(id)+'\',\'retry\')">重试</button>':'')+((['cancelled','stopped'].includes(r.status))?'<button class="btn" onclick="command(\''+esc(id)+'\',\'resume\')">恢复</button>':'')+'</div><h2>'+esc(r.id)+' '+status(r.status)+'</h2><div class="detail-grid"><div><b>任务</b><p class="muted">'+esc(x.title)+'</p></div><div><b>source</b><p class="muted">'+esc(r.source_ref)+'</p></div>'+externalMeta+'<div><b>revision</b><p class="muted">'+esc(JSON.stringify(r.revision||{}))+'</p></div><div><b>command</b>'+commandBlock+'</div><div><b>attempts</b><pre>'+esc(JSON.stringify(r.attempts||[],null,2))+'</pre></div></div><h3>Steps</h3>'+(r.steps||[]).map(s=>'<div class="step"><div>'+status(s.status)+'</div><div><b>'+esc(s.name)+'</b><div class="mono">'+esc(s.display_cmd)+'</div><pre>'+esc(JSON.stringify(s.detail||{},null,2))+'</pre></div><div>'+esc(s.exit_code??'')+'</div></div>').join('')+'</div>';showView('detail')}
-async function loadLog(id){try{const d=await api('runs/'+encodeURIComponent(id)+'/logs');const box=document.getElementById('log-'+id);if(box)box.textContent=d.log;else{const pre=document.createElement('pre');pre.id='log-'+id;pre.textContent=d.log;document.getElementById('detail-body').querySelector('.card').appendChild(pre)}}catch(e){alert(e.message)}}
-async function command(id,action){try{const current=await api('runs/'+encodeURIComponent(id));await api('runs/'+encodeURIComponent(id)+'/commands',{method:'POST',headers:{'Content-Type':'application/json','X-CF-CSRF':getCookie('cf_csrf')||''},body:JSON.stringify({action,expected_version:current.version,idempotency_key:action+'-'+id+'-'+Date.now()})});setTimeout(refresh,300);setTimeout(()=>openRun(id),500)}catch(e){alert(e.message)}}
-function getCookie(n){return document.cookie.split('; ').find(x=>x.startsWith(n+'='))?.split('=')[1]}
-async function loadControl(v){if(v==='queue'){const d=await api('queue');$('#queue-list').innerHTML=d.queue.map(r=>'<div class="card run"><div><h3>'+esc(r.id)+' '+status(r.status)+'</h3><div class="muted">'+esc(r.executor)+' · '+esc(r.source_ref)+'</div></div><button class="btn danger" onclick="command(\''+esc(r.id)+'\',\'stop\')">停止</button></div>').join('')||'<div class="muted">队列为空</div>'}if(v==='machines'){const d=await api('machines');const ms=d.configured||[];$('#machines-list').innerHTML=ms.map(m=>'<div class="card"><h3>'+esc(m.name||'')+'</h3><pre>'+esc(JSON.stringify(m,null,2))+'</pre></div>').join('')||'<div class="muted">没有机器配置</div>'}if(v==='agents'){const d=await api('agents');$('#agents-list').innerHTML=d.agents.map(r=>'<div class="card run"><div><h3>'+esc(r.id)+' '+status(r.status)+'</h3><div class="muted">'+esc(r.flow||r.kind)+' · '+esc(r.source_ref)+'</div></div><button class="btn danger" onclick="command(\''+esc(r.id)+'\',\'stop\')">中止</button></div>').join('')||'<div class="muted">没有 Agent 运行</div>'}if(v==='audit'){const d=await api('audit');$('#audit-list').textContent=JSON.stringify(d.audit,null,2)}}
-function showView(v){$$('.tab').forEach(x=>x.classList.toggle('active',x.dataset.view===v));$$('.view').forEach(x=>x.classList.toggle('active',x.id===v));if(v==='runs')refresh();if(['queue','machines','agents','audit'].includes(v))loadControl(v)}
-$$('.tab').forEach(x=>x.onclick=()=>showView(x.dataset.view));$('#start-form').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);try{const r=await api('runs',{method:'POST',headers:{'Content-Type':'application/json','X-CF-CSRF':getCookie('cf_csrf')||''},body:JSON.stringify({source_ref:f.get('source_ref'),cwd:f.get('cwd'),command:f.get('command'),kind:f.get('kind'),flow:f.get('flow'),executor:f.get('executor'),project:f.get('project'),start:true})});e.target.reset();await refresh();openRun(r.id)}catch(err){alert(err.message)}};
-refresh();setInterval(refresh,3000);try{const stream=new EventSource('/api/v1/events/stream');stream.addEventListener('record',e=>{try{const d=JSON.parse(e.data);lastSeq=Math.max(lastSeq,d.seq||0);refresh()}catch(_){}});stream.onerror=()=>{$('#live').textContent='reconnecting'}}catch(_){}
-</script></body></html>
+:root {
+  color-scheme: light dark;
+  --navy: #0a1428;
+  --navy-1: #0d1932;
+  --navy-2: #142447;
+  --navy-line: rgba(214, 224, 242, 0.14);
+  --navy-text: #e6ecf8;
+  --navy-body: #a6b4d4;
+  --navy-dim: #7f91b8;
+  --gold: #ffc72c;
+  --sky: #93c5fd;
+
+  --soft: #f4f6fa;
+  --card: #ffffff;
+  --hover: #fafbfd;
+  --code-bg: #f1f4f9;
+  --line: #e3e8f1;
+  --edge: #cbd5e6;
+  --ink: #0b1430;
+  --body: #4a5675;
+  --muted: #59657e;
+
+  --blue: #1d428a;
+  --blue-600: #163574;
+  --blue-50: #ebf0f9;
+  --blue-100: #d6e0f2;
+  --gold-50: #fff7dc;
+  --gold-ink: #8a6100;
+  --green: #16a34a;
+  --green-ink: #12803b;
+  --green-50: #eaf7ef;
+  --red: #d64545;
+  --red-50: #fdf0f0;
+  --purple: #6d4aff;
+  --purple-50: #f2eeff;
+
+  --shadow: 0 1px 2px rgba(11, 20, 48, 0.04), 0 8px 24px rgba(11, 20, 48, 0.06);
+  --radius: 12px;
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --soft: #0a101d;
+  --card: #111a2c;
+  --hover: #16213a;
+  --code-bg: #0d1526;
+  --line: #1f2c47;
+  --edge: #33456b;
+  --ink: #e8eefa;
+  --body: #aab8d6;
+  --muted: #8594b6;
+
+  --blue: #8db4f8;
+  --blue-600: #3b73de;
+  --blue-50: #16264a;
+  --blue-100: #2a4175;
+  --gold-50: #2a2410;
+  --gold-ink: #f2c14a;
+  --green: #3ccb74;
+  --green-ink: #5bd68b;
+  --green-50: #10291d;
+  --red: #f07c7c;
+  --red-50: #331a20;
+  --purple: #b39dff;
+  --purple-50: #231d3d;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 12px 28px rgba(0, 0, 0, 0.35);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --soft: #0a101d;
+    --card: #111a2c;
+    --hover: #16213a;
+    --code-bg: #0d1526;
+    --line: #1f2c47;
+    --edge: #33456b;
+    --ink: #e8eefa;
+    --body: #aab8d6;
+    --muted: #8594b6;
+    --blue: #8db4f8;
+    --blue-600: #3b73de;
+    --blue-50: #16264a;
+    --blue-100: #2a4175;
+    --gold-50: #2a2410;
+    --gold-ink: #f2c14a;
+    --green: #3ccb74;
+    --green-ink: #5bd68b;
+    --green-50: #10291d;
+    --red: #f07c7c;
+    --red-50: #331a20;
+    --purple: #b39dff;
+    --purple-50: #231d3d;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 12px 28px rgba(0, 0, 0, 0.35);
+  }
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: var(--soft); color: var(--ink); font: 14px/1.55 var(--sans); font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased; overflow-x: hidden; }
+button, input, select, textarea { font: inherit; color: inherit; }
+a { color: var(--blue); text-decoration: none; }
+
+/* Top Navy Bar (currygpu.com aesthetic) */
+.topbar {
+  position: sticky; top: 0; z-index: 30;
+  background: var(--navy); color: var(--navy-text);
+  border-bottom: 1px solid var(--navy-line);
+  padding-top: env(safe-area-inset-top, 0px);
+}
+.topbar-inner {
+  max-width: 1180px; margin: 0 auto; height: 56px; padding: 0 16px;
+  display: flex; align-items: center; gap: 16px;
+}
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; letter-spacing: -0.01em; cursor: pointer; white-space: nowrap; }
+.brand-mark {
+  width: 26px; height: 26px; border-radius: 7px;
+  background: linear-gradient(135deg, #1d428a 0%, #2b5fc4 100%);
+  border: 1px solid rgba(255, 199, 44, 0.55);
+  display: grid; place-items: center; color: var(--gold); font-weight: 800; font-size: 13px;
+}
+.brand small { color: var(--navy-dim); font-weight: 500; font-size: 12px; margin-left: 2px; }
+.nav { display: flex; align-items: center; gap: 4px; margin-left: 8px; }
+.nav-btn {
+  border: 0; background: transparent; color: var(--navy-body);
+  padding: 7px 12px; border-radius: 8px; cursor: pointer; font-weight: 500; font-size: 13.5px;
+  display: inline-flex; align-items: center; gap: 6px; transition: background .15s, color .15s;
+}
+.nav-btn:hover { background: var(--navy-2); color: #fff; }
+.nav-btn.active { background: rgba(255, 199, 44, 0.14); color: var(--gold); font-weight: 600; }
+.nav-btn .cnt {
+  font: 600 11px var(--mono); padding: 1px 6px; border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12); color: var(--navy-text);
+}
+.nav-btn.active .cnt { background: var(--gold); color: var(--navy); }
+.topbar-right { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.live-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 12px; color: var(--navy-body); padding: 4px 10px;
+  border-radius: 999px; background: var(--navy-1); border: 1px solid var(--navy-line);
+}
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+.dot.pulse { box-shadow: 0 0 0 3px rgba(60, 203, 116, 0.25); }
+.dot.warn { background: var(--gold); }
+.dot.err { background: var(--red); }
+.icon-btn {
+  width: 34px; height: 34px; border-radius: 8px; border: 1px solid var(--navy-line);
+  background: var(--navy-1); color: var(--navy-body); cursor: pointer;
+  display: grid; place-items: center; transition: background .15s, color .15s;
+}
+.icon-btn:hover { background: var(--navy-2); color: #fff; }
+
+/* Main Container */
+.wrap { max-width: 1180px; margin: 0 auto; padding: 18px 16px 88px; }
+.view { display: none; }
+.view.active { display: block; }
+
+/* Banner for Needs Human / Alerts */
+.banner {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px;
+  padding: 12px 16px; border-radius: var(--radius); margin-bottom: 16px;
+  background: var(--gold-50); border: 1px solid color-mix(in srgb, var(--gold) 55%, var(--line));
+  color: var(--gold-ink);
+}
+.banner.danger { background: var(--red-50); border-color: color-mix(in srgb, var(--red) 45%, var(--line)); color: var(--red); }
+.banner-title { font-weight: 700; display: flex; align-items: center; gap: 8px; }
+.banner-desc { font-size: 13px; opacity: 0.92; }
+
+/* Typography & Layout Helpers */
+.sec-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 20px 0 10px; flex-wrap: wrap; }
+.sec-head:first-child { margin-top: 0; }
+.sec-head h2 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; display: flex; align-items: center; gap: 8px; }
+.sec-head h2 .sub { font-weight: 400; font-size: 12.5px; color: var(--muted); }
+.grid-kpi { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+.grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.stack { display: grid; gap: 10px; }
+.row-between { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.row-gap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mono { font-family: var(--mono); font-size: 12.5px; }
+.muted { color: var(--muted); }
+.body-text { color: var(--body); }
+
+/* Cards */
+.card {
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 14px 16px; box-shadow: var(--shadow); min-width: 0;
+}
+.card.clickable { cursor: pointer; transition: border-color .15s, transform .12s, background .15s; }
+.card.clickable:hover { border-color: var(--blue); background: var(--hover); }
+.kpi { padding: 14px 16px; }
+.kpi .label { font-size: 12px; color: var(--muted); font-weight: 500; }
+.kpi .val { font-size: 24px; font-weight: 700; line-height: 1.25; margin-top: 4px; letter-spacing: -0.02em; }
+.kpi .foot { font-size: 12px; color: var(--muted); margin-top: 4px; }
+
+/* Pills & Badges */
+.pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; white-space: nowrap;
+  background: var(--code-bg); color: var(--body); border: 1px solid var(--line);
+}
+.pill.running, .pill.active, .pill.building, .pill.reviewing, .pill.accepting { background: var(--blue-50); color: var(--blue); border-color: var(--blue-100); }
+.pill.passed, .pill.KEPT, .pill.COMPLETE, .pill.ADVANCED, .pill.online { background: var(--green-50); color: var(--green-ink); border-color: color-mix(in srgb, var(--green) 30%, transparent); }
+.pill.needs_human, .pill.STALLED, .pill.paused, .pill.cancelled, .pill.caution { background: var(--gold-50); color: var(--gold-ink); border-color: color-mix(in srgb, var(--gold) 45%, transparent); }
+.pill.failed, .pill.code_failed, .pill.infra_failed, .pill.REVERTED, .pill.REGRESSED, .pill.STOP, .pill.unreachable { background: var(--red-50); color: var(--red); border-color: color-mix(in srgb, var(--red) 30%, transparent); }
+.pill.rlcr { background: var(--purple-50); color: var(--purple); border-color: color-mix(in srgb, var(--purple) 28%, transparent); }
+.pill.relay { background: var(--blue-50); color: var(--blue); border-color: var(--blue-100); }
+
+/* Buttons */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: 36px; padding: 0 13px; border-radius: 8px;
+  border: 1px solid var(--edge); background: var(--card); color: var(--ink);
+  font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap;
+  transition: background .15s, border-color .15s;
+}
+.btn:hover { background: var(--hover); border-color: var(--blue); }
+.btn.primary { background: #1d428a; border-color: #1d428a; color: #fff; }
+.btn.primary:hover { background: #163574; border-color: #163574; }
+.btn.gold { background: var(--gold); border-color: var(--gold); color: var(--navy); }
+.btn.danger { color: var(--red); border-color: color-mix(in srgb, var(--red) 35%, var(--line)); }
+.btn.danger:hover { background: var(--red-50); }
+.btn.sm { min-height: 30px; padding: 0 10px; font-size: 12px; }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* Segmented filter */
+.seg { display: inline-flex; gap: 4px; background: var(--card); border: 1px solid var(--line); padding: 3px; border-radius: 10px; max-width: 100%; overflow-x: auto; }
+.seg button {
+  border: 0; background: transparent; color: var(--body); padding: 5px 12px; border-radius: 7px;
+  cursor: pointer; font-size: 12.5px; font-weight: 600; white-space: nowrap;
+}
+.seg button.active { background: #1d428a; color: #fff; }
+
+/* Clean Command Chip (NO giant black wall) */
+.cmd-chip {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 11px; border-radius: 8px; background: var(--code-bg); border: 1px solid var(--line);
+  font: 12.5px/1.45 var(--mono); color: var(--ink); margin-top: 8px;
+  overflow: hidden;
+}
+.cmd-chip code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.cmd-chip.wrap code { white-space: pre-wrap; word-break: break-word; }
+
+/* Resource Bars & Slot Chips */
+.meter { display: grid; gap: 4px; }
+.meter-top { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+.meter-top b { color: var(--ink); font-family: var(--mono); font-weight: 600; }
+.bar { height: 7px; border-radius: 999px; background: var(--code-bg); overflow: hidden; border: 1px solid var(--line); }
+.bar > i { display: block; height: 100%; border-radius: 999px; background: var(--blue); transition: width .25s; }
+.bar.warn > i { background: var(--gold); }
+.bar.hot > i { background: var(--red); }
+
+.slots { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.slot {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 10px; border-radius: 8px; font-size: 12px;
+  border: 1px solid var(--line); background: var(--card); color: var(--body);
+}
+.slot.idle { border-color: color-mix(in srgb, var(--green) 45%, var(--line)); }
+.slot.idle .sdot { background: var(--green); }
+.slot.busy { background: var(--blue-50); border-color: var(--blue-100); color: var(--blue); cursor: pointer; font-weight: 600; }
+.slot.busy .sdot { background: var(--blue); }
+.slot.reserved { border-style: dashed; color: var(--muted); }
+.slot.reserved .sdot { background: var(--muted); }
+.slot.closed { opacity: 0.55; }
+.slot.closed .sdot { background: var(--muted); }
+.sdot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+
+/* Key-Value Metadata Grid */
+.kv-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 12px 0; }
+.kv { padding: 10px 12px; border-radius: 9px; background: var(--code-bg); border: 1px solid var(--line); min-width: 0; }
+.kv .k { font-size: 11.5px; color: var(--muted); }
+.kv .v { font-size: 13.5px; font-weight: 600; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Tables (Facts table / Rounds) */
+.table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
+table.tbl th { text-align: left; font-size: 11.5px; font-weight: 600; color: var(--muted); padding: 8px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+table.tbl td { padding: 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+table.tbl tr.row-click { cursor: pointer; }
+table.tbl tr.row-click:hover td { background: var(--hover); }
+
+/* Rotation Strip (Relay) */
+.rotation { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+.rot-node { padding: 3px 10px; border-radius: 999px; font: 600 12px var(--mono); background: var(--code-bg); color: var(--body); border: 1px solid var(--line); }
+.rot-node.active { background: #1d428a; color: #fff; border-color: #1d428a; }
+.rot-arrow { color: var(--muted); font-size: 12px; }
+
+/* Forms */
+.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.field { display: grid; gap: 5px; }
+.field.full { grid-column: 1 / -1; }
+.field label { font-size: 12px; font-weight: 600; color: var(--body); }
+.field input, .field select, .field textarea {
+  width: 100%; padding: 9px 11px; border-radius: 8px;
+  border: 1px solid var(--edge); background: var(--card); color: var(--ink);
+  outline: none; transition: border-color .15s;
+}
+.field input:focus, .field select:focus, .field textarea:focus { border-color: var(--blue); }
+.field textarea { min-height: 160px; font: 13px/1.55 var(--mono); resize: vertical; }
+.field .hint { font-size: 11.5px; color: var(--muted); }
+
+/* Log / Artifact viewer */
+.log-box {
+  background: var(--code-bg); color: var(--ink); border: 1px solid var(--line);
+  border-radius: 10px; padding: 12px; font: 12px/1.55 var(--mono);
+  white-space: pre-wrap; word-break: break-word; max-height: 460px; overflow: auto;
+  margin: 0;
+}
+details.diag { margin-top: 14px; border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; background: var(--card); }
+details.diag > summary { cursor: pointer; font-weight: 600; font-size: 13px; color: var(--muted); }
+details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
+
+.empty {
+  text-align: center; padding: 34px 16px; color: var(--muted);
+  border: 1px dashed var(--edge); border-radius: var(--radius); background: var(--card);
+}
+.empty h3 { margin: 0 0 6px; font-size: 15px; color: var(--ink); }
+.empty p { margin: 0 0 14px; font-size: 13px; }
+
+/* Modal / Drawer */
+.modal-bg {
+  position: fixed; inset: 0; z-index: 60; background: rgba(10, 20, 40, 0.56);
+  display: none; align-items: center; justify-content: center; padding: 16px;
+}
+.modal-bg.open { display: flex; }
+.modal {
+  background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+  width: min(760px, 100%); max-height: 86vh; overflow: auto; padding: 18px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);
+}
+
+/* Mobile Bottom Tab Bar */
+.bottom-nav {
+  display: none; position: fixed; left: 0; right: 0; bottom: 0; z-index: 40;
+  background: var(--navy); border-top: 1px solid var(--navy-line);
+  padding: 6px 6px calc(6px + env(safe-area-inset-bottom, 0px));
+}
+.bottom-nav button {
+  flex: 1; border: 0; background: transparent; color: var(--navy-dim);
+  display: flex; flex-direction: column; align-items: center; gap: 3px;
+  padding: 5px 2px; border-radius: 8px; cursor: pointer; font-size: 11px; font-weight: 600;
+}
+.bottom-nav button.active { color: var(--gold); background: rgba(255, 199, 44, 0.12); }
+.bottom-nav svg { width: 19px; height: 19px; }
+
+.toast {
+  position: fixed; right: 16px; bottom: 76px; z-index: 70;
+  background: var(--navy); color: #fff; border: 1px solid rgba(255, 199, 44, 0.45);
+  padding: 10px 14px; border-radius: 10px; font-size: 13px; font-weight: 500;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3); display: none;
+}
+.toast.show { display: block; }
+
+@media (max-width: 820px) {
+  .nav { display: none; }
+  .brand small { display: none; }
+  .bottom-nav { display: flex; }
+  .grid-kpi { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .grid-2 { grid-template-columns: 1fr; }
+  .kv-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .form-grid { grid-template-columns: 1fr; }
+  .wrap { padding: 14px 12px 92px; }
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand" onclick="showView('overview')">
+      <span class="brand-mark">CF</span>
+      <span>CurryFlow <small>Control</small></span>
+    </div>
+    <nav class="nav" id="top-nav">
+      <button class="nav-btn active" data-view="overview">总览</button>
+      <button class="nav-btn" data-view="agents">Agent 编排 <span class="cnt" id="cnt-agents">0</span></button>
+      <button class="nav-btn" data-view="jobs">机器作业 <span class="cnt" id="cnt-jobs">0</span></button>
+      <button class="nav-btn" data-view="machines">机器池</button>
+      <button class="nav-btn" data-view="launch">+ 发起</button>
+    </nav>
+    <div class="topbar-right">
+      <span class="live-pill"><span class="dot pulse" id="live-dot"></span><span id="live-txt">连接中</span></span>
+      <button class="icon-btn" id="theme-btn" title="切换浅色/深色主题" aria-label="切换主题">◐</button>
+      <button class="icon-btn" id="sys-btn" title="审计与系统设置" aria-label="系统设置">⚙</button>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <div id="attention-slot"></div>
+
+  <!-- 1. OVERVIEW -->
+  <section class="view active" id="view-overview">
+    <div class="grid-kpi" id="kpi-row"></div>
+    <div class="grid-2">
+      <div>
+        <div class="sec-head">
+          <h2>Agent 长任务 <span class="sub">RLCR · Relay</span></h2>
+          <button class="btn sm primary" onclick="openLaunch('rlcr')">+ 新建 Agent</button>
+        </div>
+        <div class="stack" id="ov-agents"></div>
+      </div>
+      <div>
+        <div class="sec-head">
+          <h2>机器池作业 <span class="sub">flow run</span></h2>
+          <button class="btn sm" onclick="openLaunch('job')">+ 派作业</button>
+        </div>
+        <div class="stack" id="ov-jobs"></div>
+      </div>
+    </div>
+    <div class="sec-head">
+      <h2>机器池水位 <span class="sub" id="ov-pool-sub"></span></h2>
+      <div class="row-gap">
+        <span class="muted" style="font-size:12px"><span style="color:var(--green)">●</span> 空闲 · <span style="color:var(--blue)">●</span> 作业中 · <span style="color:var(--muted)">◌</span> 专用槽</span>
+        <button class="btn sm" onclick="refreshAll()">刷新状态</button>
+      </div>
+    </div>
+    <div class="grid-2" id="ov-machines"></div>
+  </section>
+
+  <!-- 2. AGENTS (RLCR & RELAY) -->
+  <section class="view" id="view-agents">
+    <div class="sec-head">
+      <h2>Agent 编排 <span class="sub">任务定义存放于仓库外，零 Git 污染</span></h2>
+      <div class="row-gap">
+        <div class="seg" id="agent-filter">
+          <button class="active" data-f="all">全部</button>
+          <button data-f="rlcr">RLCR</button>
+          <button data-f="relay">Relay</button>
+          <button data-f="active">进行中</button>
+        </div>
+        <button class="btn primary sm" onclick="openLaunch('rlcr')">+ 发起</button>
+      </div>
+    </div>
+    <div class="stack" id="agents-list"></div>
+  </section>
+
+  <!-- 3. JOBS (FLOW / LOCAL) -->
+  <section class="view" id="view-jobs">
+    <div class="sec-head">
+      <h2>机器池作业 <span class="sub">仅展示新起点后的真实命令</span></h2>
+      <div class="row-gap">
+        <div class="seg" id="job-filter">
+          <button class="active" data-f="all">全部</button>
+          <button data-f="running">运行中</button>
+          <button data-f="passed">成功</button>
+          <button data-f="failed">失败</button>
+        </div>
+        <button class="btn primary sm" onclick="openLaunch('job')">+ 派作业</button>
+      </div>
+    </div>
+    <div class="stack" id="jobs-list"></div>
+  </section>
+
+  <!-- 4. MACHINES -->
+  <section class="view" id="view-machines">
+    <div class="sec-head">
+      <h2>机器池拓扑与槽位 <span class="sub" id="machines-sub"></span></h2>
+      <button class="btn sm" onclick="refreshAll()">刷新状态</button>
+    </div>
+    <div class="grid-kpi" id="machines-kpi"></div>
+    <div class="grid-2" id="machines-online"></div>
+  </section>
+
+  <!-- 5. LAUNCH CENTER -->
+  <section class="view" id="view-launch">
+    <div class="sec-head">
+      <h2>发起新任务</h2>
+      <div class="seg" id="launch-tabs">
+        <button class="active" data-tab="job">机器池作业</button>
+        <button data-tab="rlcr">RLCR 按计划推进</button>
+        <button data-tab="relay">Relay 多模型接力</button>
+      </div>
+    </div>
+
+    <div class="card" id="launch-job-card">
+      <form class="form-grid" id="form-job">
+        <div class="field">
+          <label>项目名</label>
+          <input name="project" list="dl-projects" placeholder="例如 curryFlow / sim / toolkit" required>
+        </div>
+        <div class="field">
+          <label>执行位置</label>
+          <select name="executor" id="job-exec">
+            <option value="flow">机器池（flow run）</option>
+            <option value="local">本机（local）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>目标机器（留空自动排队）</label>
+          <select name="machine" id="job-machine"><option value="">自动调度（任意空闲）</option></select>
+        </div>
+        <div class="field">
+          <label>槽位（可选）</label>
+          <input name="slot" placeholder="例如 s0">
+        </div>
+        <div class="field">
+          <label>线程数（可选）</label>
+          <input name="threads" type="number" min="1" placeholder="例如 4">
+        </div>
+        <div class="field">
+          <label>内存配额（可选）</label>
+          <input name="mem" placeholder="例如 8GiB">
+        </div>
+        <div class="field">
+          <label>工作目录</label>
+          <input name="cwd" value="." placeholder="本机仓库路径">
+        </div>
+        <div class="field">
+          <label>代码来源</label>
+          <input name="source_ref" value="here" placeholder="here / main / commit">
+        </div>
+        <div class="field full">
+          <label>执行命令</label>
+          <input name="command" required placeholder="例如 ci/accept --stage syntax">
+          <div class="hint">与你在终端里手敲的 flow run -- 后的命令完全一致，无多余脚本包裹。</div>
+        </div>
+        <div class="field full">
+          <div class="row-gap">
+            <button type="submit" class="btn primary">立即发起作业</button>
+            <button type="button" class="btn sm" onclick="document.querySelector('#form-job [name=command]').value='ci/accept --stage syntax'">预设：syntax</button>
+            <button type="button" class="btn sm" onclick="document.querySelector('#form-job [name=command]').value='ci/accept'">预设：全部验收</button>
+          </div>
+        </div>
+      </form>
+    </div>
+
+    <div class="card" id="launch-rlcr-card" style="display:none">
+      <form class="form-grid" id="form-rlcr">
+        <div class="field">
+          <label>任务名</label>
+          <input name="name" required placeholder="例如 control-plane-v2">
+        </div>
+        <div class="field">
+          <label>项目名</label>
+          <input name="project" list="dl-projects" placeholder="例如 curryFlow">
+        </div>
+        <div class="field">
+          <label>仓库路径（本机）</label>
+          <input name="cwd" value="." required>
+        </div>
+        <div class="field">
+          <label>工作分支（自动创建/切换）</label>
+          <input name="branch" placeholder="留空自动用 rlcr/<任务名>">
+        </div>
+        <div class="field">
+          <label>Builder 角色（Harness[:Model]）</label>
+          <input name="builder" value="claude" placeholder="claude / codex / agy / codex:gpt-5.4">
+        </div>
+        <div class="field">
+          <label>Reviewer 角色（每轮全新只读）</label>
+          <input name="reviewer" value="codex" placeholder="codex / agy / claude">
+        </div>
+        <div class="field">
+          <label>验收命令（可选）</label>
+          <input name="accept_cmd" placeholder="例如 ./ci/accept 或 pytest">
+        </div>
+        <div class="field">
+          <label>验收执行器</label>
+          <select name="accept_executor">
+            <option value="local">本机执行</option>
+            <option value="flow">机器池 flow run</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>最多轮数</label>
+          <input name="max_rounds" type="number" value="12" min="1" max="50">
+        </div>
+        <div class="field">
+          <label>单轮超时（分钟）</label>
+          <input name="turn_minutes" type="number" value="30" min="1" max="240">
+        </div>
+        <div class="field full">
+          <label>计划文档 plan.md（保存在仓库外，不会进入 Git）</label>
+          <textarea name="spec" id="rlcr-spec-input"></textarea>
+          <div class="hint">运行期由控制面存放在 ~/.local/state/curryflow/runs/&lt;run-id&gt;/spec.md，每轮内联注入 Prompt，并开启提交前防污染闸门。</div>
+        </div>
+        <div class="field full">
+          <button type="submit" class="btn primary">启动 RLCR 编排</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="card" id="launch-relay-card" style="display:none">
+      <form class="form-grid" id="form-relay">
+        <div class="field">
+          <label>接力任务名</label>
+          <input name="name" required placeholder="例如 perf-opt">
+        </div>
+        <div class="field">
+          <label>项目名</label>
+          <input name="project" list="dl-projects" placeholder="例如 sim">
+        </div>
+        <div class="field">
+          <label>仓库路径（本机）</label>
+          <input name="cwd" value="." required>
+        </div>
+        <div class="field">
+          <label>工作分支</label>
+          <input name="branch" placeholder="留空自动用 relay/<任务名>">
+        </div>
+        <div class="field full">
+          <label>轮换 Agent 顺序（逗号分隔，2–3 个）</label>
+          <input name="agents" value="codex,agy" placeholder="例如 claude,codex,agy">
+        </div>
+        <div class="field">
+          <label>验收命令（决定留下或归档退回）</label>
+          <input name="accept_cmd" placeholder="例如 ./ci/accept">
+        </div>
+        <div class="field">
+          <label>验收执行器</label>
+          <select name="accept_executor">
+            <option value="local">本机执行</option>
+            <option value="flow">机器池 flow run</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>总轮数上限</label>
+          <input name="max_rounds" type="number" value="10" min="1" max="50">
+        </div>
+        <div class="field">
+          <label>单轮预算（分钟，到点硬切）</label>
+          <input name="turn_minutes" type="number" value="20" min="1" max="120">
+        </div>
+        <div class="field full">
+          <label>任务定义 TASK.md（保存在仓库外，不会进入 Git）</label>
+          <textarea name="spec" id="relay-spec-input"></textarea>
+          <div class="hint">每轮自动把最新 TASK.md 和「已测事实」表内联注入全新会话，支持运行中途在此页面修改约束，下轮自动生效。</div>
+        </div>
+        <div class="field full">
+          <button type="submit" class="btn primary">启动 Relay 接力</button>
+        </div>
+      </form>
+    </div>
+    <datalist id="dl-projects"></datalist>
+  </section>
+
+  <!-- 6. RUN DETAIL -->
+  <section class="view" id="view-detail">
+    <div id="detail-root"></div>
+  </section>
+</main>
+
+<!-- Mobile Bottom Navigation -->
+<nav class="bottom-nav" id="bottom-nav">
+  <button class="active" data-view="overview">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+    <span>总览</span>
+  </button>
+  <button data-view="agents">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v4m0 12v4M4.9 4.9l2.8 2.8m8.6 8.6l2.8 2.8M2 12h4m12 0h4M4.9 19.1l2.8-2.8m8.6-8.6l2.8-2.8"/></svg>
+    <span>Agent</span>
+  </button>
+  <button data-view="jobs">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+    <span>作业</span>
+  </button>
+  <button data-view="machines">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><circle cx="6" cy="6.5" r="1"/><circle cx="6" cy="17.5" r="1"/></svg>
+    <span>机器</span>
+  </button>
+  <button data-view="launch">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
+    <span>发起</span>
+  </button>
+</nav>
+
+<!-- System / Audit / Artifact Modal -->
+<div class="modal-bg" id="modal-bg" onclick="if(event.target===this)closeModal()">
+  <div class="modal">
+    <div class="row-between" style="margin-bottom:12px">
+      <h2 id="modal-title" style="margin:0;font-size:16px">系统设置</h2>
+      <button class="btn sm" onclick="closeModal()">关闭</button>
+    </div>
+    <div id="modal-body"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+window.__CF_API_BASE__ = window.__CF_API_BASE__ || '/api/v1/';
+const API_BASE = window.__CF_API_BASE__;
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => [...document.querySelectorAll(s)];
+
+let state = {
+  view: 'overview',
+  prevView: 'overview',
+  detailId: null,
+  agentFilter: 'all',
+  jobFilter: 'all',
+  overview: null,
+  templates: null,
+};
+
+function esc(v) {
+  return String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function getCookie(n) {
+  return document.cookie.split('; ').find((x) => x.startsWith(n + '='))?.split('=')[1] || '';
+}
+
+function toast(msg) {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove('show'), 2600);
+}
+
+async function api(path, opt = {}) {
+  const headers = { ...(opt.headers || {}) };
+  if (opt.method && opt.method !== 'GET') {
+    headers['Content-Type'] = 'application/json';
+    const csrf = getCookie('cf_csrf');
+    if (csrf) headers['X-CF-CSRF'] = csrf;
+  }
+  const r = await fetch(API_BASE + path, { ...opt, headers });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || r.statusText);
+  return d;
+}
+
+function fmtDur(sec) {
+  sec = Math.max(0, Math.floor(Number(sec) || 0));
+  if (sec < 60) return sec + 's';
+  const m = Math.floor(sec / 60), s = sec % 60;
+  if (m < 60) return m + 'm ' + String(s).padStart(2, '0') + 's';
+  return Math.floor(m / 60) + 'h ' + (m % 60) + 'm';
+}
+
+function fmtAgo(ts) {
+  if (!ts) return '-';
+  const d = Math.max(0, Math.floor(Date.now() / 1000 - Number(ts)));
+  if (d < 60) return d + ' 秒前';
+  if (d < 3600) return Math.floor(d / 60) + ' 分钟前';
+  if (d < 86400) return Math.floor(d / 3600) + ' 小时前';
+  return Math.floor(d / 86400) + ' 天前';
+}
+
+function statusLabel(s) {
+  const map = {
+    running: '运行中', queued: '排队中', passed: '已完成', code_failed: '执行失败',
+    infra_failed: '环境异常', cancelled: '已取消', paused: '已暂停', needs_human: '待你拍板',
+    KEPT: '留下', REVERTED: '已退回', NO_CHANGES: '无改动',
+    ADVANCED: '推进', STALLED: '停滞', REGRESSED: '倒退', COMPLETE: '达成', STOP: '建议停止',
+    online: '在线', closed: '关闭', caution: '注意', unreachable: '失联',
+  };
+  return map[s] || s || '-';
+}
+
+function pill(s, text) {
+  return '<span class="pill ' + esc(s) + '">' + esc(text || statusLabel(s)) + '</span>';
+}
+
+function runDuration(r) {
+  const start = Number(r.created_at || 0);
+  if (!start) return '-';
+  const end = Number(r.ended_at || (r.status === 'running' ? Date.now() / 1000 : r.updated_at || start));
+  return fmtDur(end - start);
+}
+
+/* Theme toggle (Light / Dark matching currygpu.com) */
+function initTheme() {
+  const saved = localStorage.getItem('cf_theme');
+  if (saved) document.documentElement.setAttribute('data-theme', saved);
+  $('#theme-btn').onclick = () => {
+    const cur = document.documentElement.getAttribute('data-theme');
+    const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const next = cur ? (cur === 'dark' ? 'light' : 'dark') : (prefersDark ? 'light' : 'dark');
+    document.documentElement.setAttribute('data-theme', next);
+    localStorage.setItem('cf_theme', next);
+  };
+}
+
+function showView(v) {
+  if (v !== 'detail') state.prevView = v;
+  state.view = v;
+  $$('.view').forEach((el) => el.classList.toggle('active', el.id === 'view-' + v));
+  $$('#top-nav .nav-btn, #bottom-nav button').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
+  window.scrollTo({ top: 0, behavior: 'instant' });
+}
+
+function openLaunch(tab) {
+  showView('launch');
+  switchLaunchTab(tab);
+}
+
+function switchLaunchTab(tab) {
+  $$('#launch-tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  $('#launch-job-card').style.display = tab === 'job' ? 'block' : 'none';
+  $('#launch-rlcr-card').style.display = tab === 'rlcr' ? 'block' : 'none';
+  $('#launch-relay-card').style.display = tab === 'relay' ? 'block' : 'none';
+}
+
+/* Render Helpers */
+function agentCardHtml(r) {
+  const s = r.summary || {};
+  const cfg = r.config || {};
+  const isRlcr = r.kind === 'rlcr';
+  const curR = s.current_round ?? (r.rounds || []).length;
+  const maxR = s.max_rounds || cfg.max_rounds || '-';
+  const verdict = s.last_verdict ? pill(s.last_verdict) : '';
+  const meta = isRlcr
+    ? `Builder ${cfg.builder || '-'} · Reviewer ${cfg.reviewer || '-'}` + (s.ac_total ? ` · AC ${s.ac_done ?? 0}/${s.ac_total}` : '')
+    : `轮换 ${(cfg.agents || []).join(' → ')} · 留下 ${s.kept_count || 0} / 退回 ${s.reverted_count || 0}`;
+  return `<div class="card clickable" onclick="openDetail('${esc(r.id)}')">
+    <div class="row-between">
+      <div class="row-gap">
+        ${pill(r.kind, r.kind.toUpperCase())}
+        <strong>${esc(r.task || s.name || r.id)}</strong>
+      </div>
+      <div class="row-gap">${verdict}${pill(r.status)}</div>
+    </div>
+    <div class="muted" style="font-size:12.5px;margin-top:6px">${esc(r.project || '-')} · <span class="mono">${esc(s.branch || r.source_ref)}</span> · 第 ${esc(curR)}/${esc(maxR)} 轮</div>
+    <div class="body-text" style="font-size:13px;margin-top:5px">${esc(s.headline || meta)}</div>
+    <div class="row-between muted" style="font-size:12px;margin-top:8px">
+      <span>${esc(meta)}</span>
+      <span>${fmtAgo(r.updated_at)}</span>
+    </div>
+  </div>`;
+}
+
+function jobCardHtml(r) {
+  const s = r.summary || {};
+  const step = (r.steps || [])[0] || {};
+  const d = step.detail || {};
+  const cmd = s.headline || d.clean_cmd || (r.command || []).join(' ');
+  const loc = [s.machine || d.machine || (r.executor === 'local' ? '本机' : ''), s.slot || d.slot].filter(Boolean).join(' / ');
+  const last = s.last || d.last || '';
+  return `<div class="card clickable" onclick="openDetail('${esc(r.id)}')">
+    <div class="row-between">
+      <div class="row-gap">
+        <strong>${esc(r.project || '未命名项目')}</strong>
+        <span class="pill">${esc(loc || r.executor)}</span>
+      </div>
+      <div class="row-gap">
+        <span class="mono muted">${runDuration(r)}</span>
+        ${pill(r.status)}
+      </div>
+    </div>
+    <div class="cmd-chip"><code>${esc(cmd)}</code></div>
+    ${last ? `<div class="muted" style="font-size:12px;margin-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">进度 · ${esc(last)}</div>` : ''}
+    <div class="row-between muted" style="font-size:11.5px;margin-top:6px">
+      <span class="mono">${esc(r.id)}</span>
+      <span>${fmtAgo(r.updated_at)}</span>
+    </div>
+  </div>`;
+}
+
+function machineCardHtml(m) {
+  const cpuPct = m.total_cpus ? Math.min(100, Math.round((m.used_cpus / m.total_cpus) * 100)) : 0;
+  const memPct = m.total_mem_gib ? Math.min(100, Math.round((m.used_mem_gib / m.total_mem_gib) * 100)) : 0;
+  const cpuCls = cpuPct > 90 ? 'hot' : (cpuPct > 70 ? 'warn' : '');
+  const memCls = memPct > 85 ? 'hot' : (memPct > 65 ? 'warn' : '');
+  const slotsHtml = (m.slots || []).map((sl) => {
+    const click = sl.job ? `onclick="openDetail('${esc(sl.job.run_id)}')"` : '';
+    const cap = sl.threads ? ` · ${sl.threads}C` : '';
+    const extra = sl.job
+      ? ` · ${esc(sl.job.project || '作业')}`
+      : (sl.reserved ? `${cap} · 专供${sl.owner ? ' ' + esc(sl.owner) : ''}` : cap);
+    return `<span class="slot ${esc(sl.state)}" ${click} title="${esc(sl.note || sl.name)}"><span class="sdot"></span><span class="mono">${esc(sl.name)}</span><span>${extra}</span></span>`;
+  }).join('');
+  const jobsHtml = (m.running_jobs || []).map((j) =>
+    `<div class="cmd-chip" style="cursor:pointer" onclick="openDetail('${esc(j.run_id)}')"><code>${esc(j.project ? `[${j.project}] ` : '')}${esc(j.cmd)}</code><span class="mono muted">${esc(j.slot || '')} ${fmtDur(j.secs)}</span></div>`
+  ).join('');
+  const gpus = (m.gpus || []).length ? `<span class="pill">${m.gpus.length} GPU</span>` : '';
+  const tags = [
+    pill(m.state),
+    m.runtime ? `<span class="pill">${esc(m.runtime)}</span>` : '',
+    m.auto ? '<span class="pill">自动队列</span>' : '',
+    m.shared ? '<span class="pill">共享</span>' : '',
+    gpus,
+  ].filter(Boolean).join('');
+
+  return `<div class="card">
+    <div class="row-between">
+      <strong style="font-size:15px">${esc(m.name)}</strong>
+      <div class="row-gap">${tags}</div>
+    </div>
+    ${m.about ? `<div class="muted" style="font-size:12.5px;margin-top:6px">${esc(m.about)}</div>` : ''}
+    ${m.closed_reason ? `<div class="muted" style="font-size:12px;margin-top:4px;color:var(--gold-ink)">关闭原因：${esc(m.closed_reason)}</div>` : ''}
+    ${m.caution_reason ? `<div style="font-size:12px;margin-top:6px;padding:6px 9px;border-radius:8px;background:var(--gold-50);color:var(--gold-ink);border:1px solid color-mix(in srgb,var(--gold) 40%,var(--line))">注意：${esc(m.caution_reason)}</div>` : ''}
+    ${m.total_cpus > 0 ? `<div class="grid-2" style="margin-top:10px;gap:10px">
+      <div class="meter">
+        <div class="meter-top"><span>CPU 核</span><b>${m.used_cpus} / ${m.total_cpus}</b></div>
+        <div class="bar ${cpuCls}"><i style="width:${cpuPct}%"></i></div>
+      </div>
+      <div class="meter">
+        <div class="meter-top"><span>内存</span><b>${m.used_mem_gib} / ${m.total_mem_gib} GiB</b></div>
+        <div class="bar ${memCls}"><i style="width:${memPct}%"></i></div>
+      </div>
+    </div>` : ''}
+    ${slotsHtml ? `<div class="slots">${slotsHtml}</div>` : ''}
+    ${jobsHtml}
+  </div>`;
+}
+
+function renderOverview() {
+  const ov = state.overview;
+  if (!ov) return;
+  const m = ov.machines || {};
+  const totals = m.totals || {};
+
+  $('#cnt-agents').textContent = (ov.active_agents || []).length;
+  $('#cnt-jobs').textContent = (ov.active_jobs || []).length;
+
+  // P0 Attention Banner (only shown when actionable!)
+  const banners = [];
+  for (const r of (ov.needs_human || [])) {
+    const reason = (r.summary || {}).needs_human_reason || '需要你的确认或人工指导';
+    banners.push(`<div class="banner">
+      <div>
+        <div class="banner-title">待你拍板 · ${esc(r.kind.toUpperCase())} ${esc(r.task || r.id)}</div>
+        <div class="banner-desc">${esc(reason)}</div>
+      </div>
+      <button class="btn gold sm" onclick="openDetail('${esc(r.id)}')">立即处理 →</button>
+    </div>`);
+  }
+  for (const al of (m.alerts || []).slice(0, 3)) {
+    const text = typeof al === 'string' ? al : (al.text || al.msg || JSON.stringify(al));
+    banners.push(`<div class="banner danger"><div><div class="banner-title">机器池告警</div><div class="banner-desc">${esc(text)}</div></div><button class="btn sm" onclick="showView('machines')">查看机器</button></div>`);
+  }
+  $('#attention-slot').innerHTML = banners.join('');
+
+  // KPIs
+  $('#kpi-row').innerHTML = `
+    <div class="card kpi clickable" onclick="showView('agents')">
+      <div class="label">Agent 编排</div>
+      <div class="val">${(ov.active_agents || []).length} <span class="muted" style="font-size:13px;font-weight:500">/ ${(ov.agents || []).length} 总计</span></div>
+      <div class="foot">RLCR &amp; Relay 活跃任务</div>
+    </div>
+    <div class="card kpi clickable" onclick="showView('jobs')">
+      <div class="label">机器池作业</div>
+      <div class="val">${(ov.active_jobs || []).length} <span class="muted" style="font-size:13px;font-weight:500">运行中</span></div>
+      <div class="foot">排队 ${totals.queued_jobs || 0} · 本期共 ${(ov.jobs || []).length} 条</div>
+    </div>
+    <div class="card kpi clickable" onclick="showView('machines')">
+      <div class="label">算力核池</div>
+      <div class="val">${totals.used_cpus || 0} <span class="muted" style="font-size:13px;font-weight:500">/ ${totals.total_cpus || 0} 核</span></div>
+      <div class="foot">${totals.online || 0} 台在线节点</div>
+    </div>
+    <div class="card kpi clickable" onclick="showView('machines')">
+      <div class="label">内存分配</div>
+      <div class="val">${totals.used_mem_gib || 0} <span class="muted" style="font-size:13px;font-weight:500">/ ${totals.total_mem_gib || 0} GiB</span></div>
+      <div class="foot">${(m.alerts || []).length ? (m.alerts.length + ' 条告警') : '机器池状态健康'}</div>
+    </div>`;
+
+  // Overview Agents
+  const agList = (ov.agents || []).slice(0, 5);
+  $('#ov-agents').innerHTML = agList.length
+    ? agList.map(agentCardHtml).join('')
+    : `<div class="empty"><h3>还没有 RLCR / Relay 任务</h3><p>任务定义将保存在代码库外部，零 Git 污染，支持随时改约束与人工 Steer。</p><button class="btn primary sm" onclick="openLaunch('rlcr')">+ 发起第一个 Agent 任务</button></div>`;
+
+  // Overview Jobs
+  const jobList = (ov.jobs || []).slice(0, 5);
+  $('#ov-jobs').innerHTML = jobList.length
+    ? jobList.map(jobCardHtml).join('')
+    : `<div class="empty"><h3>新起点暂无机器作业</h3><p>你在终端敲 <span class="mono">flow run</span> 或从这里发起的作业会实时出现，老 CI 噪音已彻底过滤。</p><button class="btn sm" onclick="openLaunch('job')">+ 发起机器作业</button></div>`;
+
+  // All machines ordered cleanly: active jobs -> online -> caution -> ephemeral/other -> closed
+  const stateRank = (x) => {
+    if (x.state === 'closed') return 4;
+    if (x.total_cpus === 0) return 3;
+    if (x.state === 'caution' || x.state === 'unreachable') return 2;
+    return 1;
+  };
+  const allMachines = [...(m.machines || [])].sort((a, b) =>
+    (stateRank(a) - stateRank(b)) ||
+    ((b.running_jobs || []).length - (a.running_jobs || []).length) ||
+    (b.total_cpus - a.total_cpus) ||
+    a.name.localeCompare(b.name)
+  );
+  $('#ov-pool-sub').textContent = `${totals.online || 0} / ${totals.total || 0} 台在线 · 已用 ${totals.used_cpus || 0}/${totals.total_cpus || 0} 核`;
+  $('#ov-machines').innerHTML = allMachines.map(machineCardHtml).join('') || '<div class="empty"><p>未发现已登记机器</p></div>';
+
+  // Populate Agents view
+  const filteredAgents = (ov.agents || []).filter((r) => {
+    if (state.agentFilter === 'all') return true;
+    if (state.agentFilter === 'active') return ['running', 'queued', 'paused', 'needs_human'].includes(r.status);
+    return r.kind === state.agentFilter;
+  });
+  $('#agents-list').innerHTML = filteredAgents.length
+    ? filteredAgents.map(agentCardHtml).join('')
+    : `<div class="empty"><h3>当前筛选下没有 Agent 任务</h3><p>支持通过 Web 直接发起，或在聊天里用 curryflow skill 自动同步上屏。</p><button class="btn primary sm" onclick="openLaunch('rlcr')">+ 发起 RLCR / Relay</button></div>`;
+
+  // Populate Jobs view
+  const filteredJobs = (ov.jobs || []).filter((r) => {
+    if (state.jobFilter === 'all') return true;
+    if (state.jobFilter === 'running') return ['running', 'queued'].includes(r.status);
+    if (state.jobFilter === 'failed') return ['code_failed', 'infra_failed'].includes(r.status);
+    return r.status === state.jobFilter;
+  });
+  $('#jobs-list').innerHTML = filteredJobs.length
+    ? filteredJobs.map(jobCardHtml).join('')
+    : `<div class="empty"><h3>暂无匹配的机器作业</h3><p>发起新作业或切换筛选条件查看。</p></div>`;
+
+  // Populate Machines view
+  $('#machines-sub').textContent = m.available ? `共 ${totals.total || 0} 台登记节点 · ${totals.online || 0} 台在线算力` : (m.error || '未连接到 flow ls');
+  $('#machines-kpi').innerHTML = `
+    <div class="card kpi"><div class="label">在线算力机</div><div class="val">${totals.online || 0} <span class="muted" style="font-size:13px">/ ${totals.total || 0}</span></div></div>
+    <div class="card kpi"><div class="label">总核池占用</div><div class="val">${totals.used_cpus || 0} <span class="muted" style="font-size:13px">/ ${totals.total_cpus || 0}</span></div></div>
+    <div class="card kpi"><div class="label">总内存占用</div><div class="val">${totals.used_mem_gib || 0} <span class="muted" style="font-size:13px">/ ${totals.total_mem_gib || 0} GiB</span></div></div>
+    <div class="card kpi"><div class="label">运行 / 排队</div><div class="val">${totals.running_jobs || 0} <span class="muted" style="font-size:13px">/ ${totals.queued_jobs || 0}</span></div></div>`;
+
+  const activeM = allMachines.filter((x) => x.state !== 'closed' && x.total_cpus > 0);
+  $('#machines-online').innerHTML = allMachines.map(machineCardHtml).join('') || '<div class="empty"><p>没有已登记机器</p></div>';
+
+  // Populate Launch datalists & machine dropdown (preserve user selection)
+  const dl = $('#dl-projects');
+  if (dl && !dl.children.length && (m.projects || []).length) {
+    dl.innerHTML = m.projects.map((p) => `<option value="${esc(p)}">`).join('');
+  }
+  const msel = $('#job-machine');
+  if (msel && msel.options.length <= 1 && activeM.length) {
+    msel.innerHTML = '<option value="">自动调度（任意空闲）</option>' + activeM.map((x) => `<option value="${esc(x.name)}">${esc(x.name)} (${x.total_cpus}核 / ${x.total_mem_gib}GiB)</option>`).join('');
+  }
+}
+
+/* Detail View */
+async function openDetail(id) {
+  state.detailId = id;
+  showView('detail');
+  $('#detail-root').innerHTML = '<div class="card muted">读取详情中…</div>';
+  try {
+    const r = await api('runs/' + encodeURIComponent(id));
+    renderDetail(r);
+  } catch (e) {
+    $('#detail-root').innerHTML = `<div class="card"><p style="color:var(--red)">加载失败：${esc(e.message)}</p><button class="btn sm" onclick="showView(state.prevView)">返回</button></div>`;
+  }
+}
+
+function renderDetail(r) {
+  const isAgent = r.kind === 'rlcr' || r.kind === 'relay';
+  const s = r.summary || {};
+  const cfg = r.config || {};
+  const actions = [];
+  if (isAgent) {
+    if (r.status === 'running') actions.push(`<button class="btn sm" onclick="runCmd('${esc(r.id)}','pause')">暂停</button>`);
+    if (['paused', 'needs_human', 'cancelled', 'infra_failed'].includes(r.status)) actions.push(`<button class="btn primary sm" onclick="runCmd('${esc(r.id)}','resume')">继续下一轮</button>`);
+    if (['running', 'queued', 'paused', 'needs_human'].includes(r.status)) actions.push(`<button class="btn danger sm" onclick="runCmd('${esc(r.id)}','stop')">中止</button>`);
+  } else {
+    if (['running', 'queued'].includes(r.status)) actions.push(`<button class="btn danger sm" onclick="runCmd('${esc(r.id)}','stop')">取消作业</button>`);
+    if (['code_failed', 'infra_failed', 'cancelled', 'passed'].includes(r.status)) actions.push(`<button class="btn sm" onclick="runCmd('${esc(r.id)}','retry')">重新运行</button>`);
+  }
+
+  let bodyHtml = '';
+  if (isAgent) {
+    const rounds = r.rounds || [];
+    const needsBanner = r.status === 'needs_human'
+      ? `<div class="banner"><div><div class="banner-title">已暂停等待你的决策</div><div class="banner-desc">${esc(s.needs_human_reason || '请审查下方轮次结果后输入补充指令或修改任务定义再继续。')}</div></div></div>`
+      : '';
+
+    const steerBox = `<div class="card" style="margin-top:12px">
+      <div class="row-between" style="margin-bottom:8px">
+        <strong>人工干预（Steer）</strong>
+        <span class="muted" style="font-size:12px">注入到下一轮 Prompt，不修改仓库代码</span>
+      </div>
+      <div class="row-gap">
+        <input id="steer-input" style="flex:1;min-width:200px;padding:9px 11px;border-radius:8px;border:1px solid var(--edge);background:var(--card)" placeholder="例如：别再动 parser，先把核心测试边界修绿…">
+        <button class="btn primary sm" onclick="submitSteer('${esc(r.id)}', true)">发送并继续</button>
+        <button class="btn sm" onclick="submitSteer('${esc(r.id)}', false)">仅留给下轮</button>
+      </div>
+      ${(r.steers || []).length ? `<div class="muted" style="font-size:12px;margin-top:8px">最近干预：${esc(r.steers[r.steers.length - 1].message)}</div>` : ''}
+    </div>`;
+
+    let roundsSection = '';
+    if (r.kind === 'relay') {
+      const rot = (cfg.agents || []).map((a, i) =>
+        (i ? '<span class="rot-arrow">→</span>' : '') + `<span class="rot-node ${a === s.active_agent ? 'active' : ''}">${esc(a)}</span>`
+      ).join('');
+      const rows = rounds.map((rd) => {
+        const sha = rd.commit_sha ? rd.commit_sha.slice(0, 9) : '-';
+        const arch = rd.archive_branch ? ` <span class="pill">存档:${esc(rd.archive_branch)}</span>` : '';
+        const btns = Object.entries(rd.artifacts || {}).map(([k, p]) =>
+          `<button class="btn sm" onclick="event.stopPropagation();viewArtifact('${esc(r.id)}','${esc(p)}','第 ${rd.round_no} 轮 · ${esc(k)}')">${esc(k)}</button>`
+        ).join(' ');
+        return `<tr>
+          <td class="mono">#${rd.round_no}</td>
+          <td><span class="mono">${esc(rd.agent)}</span></td>
+          <td class="mono">${esc(sha)}${arch}</td>
+          <td>${esc(rd.summary || '-')}</td>
+          <td>${pill(rd.verdict || rd.status)}</td>
+          <td>${rd.timed_out ? '<span class="pill cancelled">超时</span>' : '否'}</td>
+          <td><div class="row-gap">${btns}</div></td>
+        </tr>`;
+      }).join('');
+      roundsSection = `<div class="card" style="margin-top:12px">
+        <div class="row-between"><strong>轮换队列与「已测事实」</strong><div class="rotation">${rot}</div></div>
+        <div class="table-wrap" style="margin-top:10px">
+          <table class="tbl">
+            <thead><tr><th>轮次</th><th>Agent</th><th>提交</th><th>改动与验收结果</th><th>结论</th><th>超时</th><th>产物</th></tr></thead>
+            <tbody>${rows || '<tr><td colspan="7" class="muted" style="text-align:center;padding:20px">尚无轮次记录</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>`;
+    } else {
+      const cards = rounds.map((rd) => {
+        const btns = Object.entries(rd.artifacts || {}).map(([k, p]) =>
+          `<button class="btn sm" onclick="viewArtifact('${esc(r.id)}','${esc(p)}','第 ${rd.round_no} 轮 · ${esc(k)}')">${esc(k)}</button>`
+        ).join(' ');
+        const ac = rd.metrics && rd.metrics.ac_total ? `<span class="pill">AC ${rd.metrics.ac_done ?? 0}/${rd.metrics.ac_total}</span>` : '';
+        return `<div class="card">
+          <div class="row-between">
+            <div class="row-gap">
+              <strong class="mono">Round ${rd.round_no}</strong>
+              <span class="pill">${esc(rd.agent)}</span>
+              ${ac}
+              ${rd.commit_sha ? `<span class="mono muted">${esc(rd.commit_sha.slice(0, 9))}</span>` : ''}
+            </div>
+            <div class="row-gap">${pill(rd.verdict || rd.status)}</div>
+          </div>
+          <div style="margin-top:8px;font-size:13.5px">${esc(rd.summary || '-')}</div>
+          ${rd.feedback ? `<details class="diag" style="margin-top:8px"><summary>查看本轮评审意见</summary><pre class="log-box">${esc(rd.feedback)}</pre></details>` : ''}
+          ${btns ? `<div class="row-gap" style="margin-top:10px">${btns}</div>` : ''}
+        </div>`;
+      }).join('');
+      roundsSection = `<div class="sec-head"><h2>轮次时间线 <span class="sub">每轮由全新只读 Reviewer 独立评判</span></h2></div><div class="stack">${cards || '<div class="empty"><p>尚无轮次记录</p></div>'}</div>`;
+    }
+
+    const specEditor = `<div class="card" style="margin-top:14px">
+      <div class="row-between" style="margin-bottom:8px">
+        <div>
+          <strong>${r.kind === 'rlcr' ? '计划文档 plan.md' : '任务定义 TASK.md'}</strong>
+          <div class="muted" style="font-size:12px">存放在控制面仓库外目录（不进入目标 Git 仓库），保存后下一轮立即生效</div>
+        </div>
+        <button class="btn primary sm" onclick="saveSpec('${esc(r.id)}')">保存修改</button>
+      </div>
+      <div class="field"><textarea id="spec-editor">${esc(r.spec || '')}</textarea></div>
+    </div>`;
+
+    bodyHtml = `
+      ${needsBanner}
+      <div class="kv-grid">
+        <div class="kv"><div class="k">项目 / 分支</div><div class="v mono">${esc(r.project || '-')} · ${esc(s.branch || r.source_ref)}</div></div>
+        <div class="kv"><div class="k">轮次进度</div><div class="v">第 ${esc(s.current_round ?? 0)} / ${esc(s.max_rounds || cfg.max_rounds || '-')} 轮</div></div>
+        <div class="kv"><div class="k">${r.kind === 'rlcr' ? 'AC 覆盖 / 停滞' : '留下 / 退回'}</div><div class="v">${r.kind === 'rlcr' ? ((s.ac_total ? `${s.ac_done ?? 0}/${s.ac_total}` : '-') + ` · 停滞 ${s.stalled_streak || 0}`) : `${s.kept_count || 0} 留 / ${s.reverted_count || 0} 退`}</div></div>
+        <div class="kv"><div class="k">验收命令</div><div class="v mono">${esc(cfg.accept_cmd || '未配置')}</div></div>
+      </div>
+      ${steerBox}
+      ${roundsSection}
+      ${specEditor}
+      <div class="card" style="margin-top:14px">
+        <div class="row-between" style="margin-bottom:8px"><strong>运行日志</strong><button class="btn sm" onclick="loadRunLog('${esc(r.id)}')">刷新日志</button></div>
+        <pre class="log-box" id="detail-log">点击“刷新日志”加载最新输出…</pre>
+      </div>`;
+  } else {
+    const step = (r.steps || [])[0] || {};
+    const d = step.detail || {};
+    const cleanCmd = s.headline || d.clean_cmd || (r.command || []).join(' ');
+    const loc = [s.machine || d.machine || (r.executor === 'local' ? '本机' : '-'), s.slot || d.slot].filter(Boolean).join(' / ');
+    const commit = (s.commit || (d.commit ? String(d.commit).slice(0, 9) : '') || (r.revision && r.revision.head ? String(r.revision.head).slice(0, 9) : '') || '-');
+    bodyHtml = `
+      <div class="kv-grid">
+        <div class="kv"><div class="k">项目</div><div class="v">${esc(r.project || '-')}</div></div>
+        <div class="kv"><div class="k">机器 / 槽位</div><div class="v mono">${esc(loc)}</div></div>
+        <div class="kv"><div class="k">耗时</div><div class="v mono">${runDuration(r)}</div></div>
+        <div class="kv"><div class="k">提交</div><div class="v mono">${esc(commit)}</div></div>
+      </div>
+      <div class="card">
+        <div class="row-between"><strong>执行命令</strong><button class="btn sm" onclick="navigator.clipboard?.writeText(${JSON.stringify(cleanCmd)});toast('已复制命令')">复制</button></div>
+        <div class="cmd-chip wrap"><code>${esc(cleanCmd)}</code></div>
+        ${(s.last || d.last) ? `<div class="muted" style="font-size:12.5px;margin-top:8px">最后进度：${esc(s.last || d.last)}</div>` : ''}
+      </div>
+      <div class="card" style="margin-top:12px">
+        <div class="row-between" style="margin-bottom:8px"><strong>运行日志</strong><button class="btn sm" onclick="loadRunLog('${esc(r.id)}')">刷新日志</button></div>
+        <pre class="log-box" id="detail-log">加载日志中…</pre>
+      </div>
+      <details class="diag">
+        <summary>底层诊断明细（原始命令 / 尝试记录）</summary>
+        <pre class="log-box">${esc(JSON.stringify({ source_ref: r.source_ref, cwd: r.cwd, error: r.error, attempts: r.attempts }, null, 2))}</pre>
+      </details>`;
+  }
+
+  $('#detail-root').innerHTML = `
+    <div class="row-between" style="margin-bottom:12px">
+      <div class="row-gap">
+        <button class="btn sm" onclick="showView(state.prevView)">← 返回</button>
+        ${pill(r.kind, r.kind === 'rlcr' ? 'RLCR' : (r.kind === 'relay' ? 'Relay' : '作业'))}
+        <strong style="font-size:16px">${esc(r.task || r.id)}</strong>
+        ${pill(r.status)}
+      </div>
+      <div class="row-gap">${actions.join('')}</div>
+    </div>
+    ${bodyHtml}`;
+
+  if (!isAgent) loadRunLog(r.id);
+}
+
+async function loadRunLog(id) {
+  const el = $('#detail-log');
+  if (!el) return;
+  try {
+    const d = await api('runs/' + encodeURIComponent(id) + '/logs');
+    el.textContent = d.log || '（暂无日志输出）';
+    el.scrollTop = el.scrollHeight;
+  } catch (e) {
+    el.textContent = '日志读取失败：' + e.message;
+  }
+}
+
+async function viewArtifact(id, relPath, title) {
+  openModal(title, '<div class="muted">加载中…</div>');
+  try {
+    const d = await api('runs/' + encodeURIComponent(id) + '/artifact?path=' + encodeURIComponent(relPath));
+    $('#modal-body').innerHTML = `<div class="muted mono" style="font-size:11.5px;margin-bottom:8px">${esc(relPath)}</div><pre class="log-box">${esc(d.content || '')}</pre>`;
+  } catch (e) {
+    $('#modal-body').innerHTML = `<p style="color:var(--red)">${esc(e.message)}</p>`;
+  }
+}
+
+async function runCmd(id, action, extra = {}) {
+  try {
+    const cur = await api('runs/' + encodeURIComponent(id));
+    await api('runs/' + encodeURIComponent(id) + '/commands', {
+      method: 'POST',
+      body: JSON.stringify({ action, expected_version: cur.version, idempotency_key: action + '-' + id + '-' + Date.now(), ...extra }),
+    });
+    toast('已提交操作：' + action);
+    setTimeout(() => { refreshAll(); if (state.view === 'detail' && state.detailId === id) openDetail(id); }, 350);
+  } catch (e) {
+    toast('操作失败：' + e.message);
+  }
+}
+
+async function submitSteer(id, autoResume) {
+  const inp = $('#steer-input');
+  const msg = (inp?.value || '').trim();
+  if (!msg) return toast('请先输入补充指令');
+  await runCmd(id, 'steer', { message: msg, auto_resume: autoResume });
+  if (inp) inp.value = '';
+}
+
+async function saveSpec(id) {
+  const content = $('#spec-editor')?.value ?? '';
+  await runCmd(id, 'update_spec', { content });
+  toast('已保存仓库外任务定义（下轮生效）');
+}
+
+function openModal(title, html) {
+  $('#modal-title').textContent = title;
+  $('#modal-body').innerHTML = html;
+  $('#modal-bg').classList.add('open');
+}
+
+function closeModal() {
+  $('#modal-bg').classList.remove('open');
+}
+
+async function openSystemModal() {
+  openModal('系统设置与操作审计', '<div class="muted">加载中…</div>');
+  try {
+    const [aud, ov] = await Promise.all([api('audit'), api('overview')]);
+    const since = ov.reconcile_since ? new Date(ov.reconcile_since * 1000).toLocaleString() : '未设置';
+    const rows = (aud.audit || []).slice(0, 30).map((a) =>
+      `<tr><td class="mono">${esc(a.action)}</td><td class="mono">${esc(a.target || '-')}</td><td>${esc(a.actor)}</td><td class="muted">${fmtAgo(a.created_at)}</td></tr>`
+    ).join('');
+    $('#modal-body').innerHTML = `
+      <div class="card" style="margin-bottom:12px">
+        <div class="row-between">
+          <div>
+            <strong>新起点基线（reconcile_since）</strong>
+            <div class="muted" style="font-size:12.5px">当前基线：${esc(since)}（早于此时间的机器池旧记录不会再被同步回来）</div>
+          </div>
+          <button class="btn danger sm" onclick="resetBaseline()">清空历史并重置基线</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="tbl">
+          <thead><tr><th>操作</th><th>对象</th><th>发起方</th><th>时间</th></tr></thead>
+          <tbody>${rows || '<tr><td colspan="4" class="muted" style="text-align:center;padding:16px">暂无审计记录</td></tr>'}</tbody>
+        </table>
+      </div>`;
+  } catch (e) {
+    $('#modal-body').innerHTML = `<p style="color:var(--red)">${esc(e.message)}</p>`;
+  }
+}
+
+async function resetBaseline() {
+  if (!confirm('确认清空当前控制面的所有历史记录，并以此刻为新起点？')) return;
+  try {
+    await api('system/reset', { method: 'POST', body: '{}' });
+    closeModal();
+    toast('已清空历史并重置同步基线');
+    refreshAll();
+  } catch (e) {
+    toast('重置失败：' + e.message);
+  }
+}
+
+async function refreshAll() {
+  try {
+    state.overview = await api('overview');
+    renderOverview();
+    $('#live-dot').className = 'dot pulse';
+    $('#live-txt').textContent = '已连接';
+  } catch (e) {
+    $('#live-dot').className = 'dot err';
+    $('#live-txt').textContent = '断开';
+  }
+}
+
+async function loadTemplates() {
+  try {
+    state.templates = await api('templates');
+    if ($('#rlcr-spec-input') && !$('#rlcr-spec-input').value) $('#rlcr-spec-input').value = state.templates.rlcr || '';
+    if ($('#relay-spec-input') && !$('#relay-spec-input').value) $('#relay-spec-input').value = state.templates.relay || '';
+  } catch (_) {}
+}
+
+/* Bind UI Events */
+initTheme();
+$$('#top-nav .nav-btn, #bottom-nav button').forEach((b) => { b.onclick = () => showView(b.dataset.view); });
+$$('#launch-tabs button').forEach((b) => { b.onclick = () => switchLaunchTab(b.dataset.tab); });
+$$('#agent-filter button').forEach((b) => {
+  b.onclick = () => {
+    state.agentFilter = b.dataset.f;
+    $$('#agent-filter button').forEach((x) => x.classList.toggle('active', x === b));
+    renderOverview();
+  };
+});
+$$('#job-filter button').forEach((b) => {
+  b.onclick = () => {
+    state.jobFilter = b.dataset.f;
+    $$('#job-filter button').forEach((x) => x.classList.toggle('active', x === b));
+    renderOverview();
+  };
+});
+$('#sys-btn').onclick = openSystemModal;
+
+$('#form-job').onsubmit = async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  try {
+    const r = await api('runs', {
+      method: 'POST',
+      body: JSON.stringify({
+        kind: f.get('executor') === 'flow' ? 'flow-job' : 'manual',
+        flow: f.get('executor') === 'flow' ? 'flow-job' : 'shell',
+        executor: f.get('executor'),
+        project: f.get('project'),
+        machine: f.get('machine'),
+        slot: f.get('slot'),
+        threads: f.get('threads') ? Number(f.get('threads')) : null,
+        mem: f.get('mem'),
+        cwd: f.get('cwd'),
+        source_ref: f.get('source_ref'),
+        command: f.get('command'),
+        start: true,
+      }),
+    });
+    toast('已发起作业：' + r.id);
+    await refreshAll();
+    openDetail(r.id);
+  } catch (err) { toast('发起失败：' + err.message); }
+};
+
+$('#form-rlcr').onsubmit = async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  try {
+    const r = await api('runs', {
+      method: 'POST',
+      body: JSON.stringify({
+        kind: 'rlcr', flow: 'rlcr',
+        name: f.get('name'), project: f.get('project'), cwd: f.get('cwd'), branch: f.get('branch'),
+        builder: f.get('builder'), reviewer: f.get('reviewer'),
+        accept_cmd: f.get('accept_cmd'), accept_executor: f.get('accept_executor'),
+        max_rounds: Number(f.get('max_rounds') || 12), turn_minutes: Number(f.get('turn_minutes') || 30),
+        spec: f.get('spec'), start: true,
+      }),
+    });
+    toast('已启动 RLCR：' + r.id);
+    await refreshAll();
+    openDetail(r.id);
+  } catch (err) { toast('启动失败：' + err.message); }
+};
+
+$('#form-relay').onsubmit = async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  try {
+    const r = await api('runs', {
+      method: 'POST',
+      body: JSON.stringify({
+        kind: 'relay', flow: 'relay',
+        name: f.get('name'), project: f.get('project'), cwd: f.get('cwd'), branch: f.get('branch'),
+        agents: f.get('agents'), accept_cmd: f.get('accept_cmd'), accept_executor: f.get('accept_executor'),
+        max_rounds: Number(f.get('max_rounds') || 10), turn_minutes: Number(f.get('turn_minutes') || 20),
+        spec: f.get('spec'), start: true,
+      }),
+    });
+    toast('已启动 Relay：' + r.id);
+    await refreshAll();
+    openDetail(r.id);
+  } catch (err) { toast('启动失败：' + err.message); }
+};
+
+refreshAll();
+loadTemplates();
+setInterval(refreshAll, 4000);
+try {
+  const es = new EventSource(API_BASE + 'events/stream');
+  es.addEventListener('record', () => {
+    refreshAll();
+    if (state.view === 'detail' && state.detailId) openDetail(state.detailId);
+  });
+  es.onerror = () => { $('#live-dot').className = 'dot warn'; $('#live-txt').textContent = '重连中'; };
+} catch (_) {}
+</script>
+</body>
+</html>

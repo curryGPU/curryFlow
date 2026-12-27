@@ -5,7 +5,7 @@ A zero-daemon, pure-Docker multi-machine job scheduler over `SSH + flock`, paire
 [中文](README.md) | **English** | [Website (currygpu.com)](https://currygpu.com) | [Zhihu Column](https://www.zhihu.com/column/c_2045062272595318728)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version: v0.2.0](https://img.shields.io/badge/Version-v0.2.0-008080.svg)](VERSION)
+[![Version: v0.3.0](https://img.shields.io/badge/Version-v0.3.0-008080.svg)](VERSION)
 [![Runtime: Pure Docker](https://img.shields.io/badge/Runtime-Pure%20Docker%20(Zero%20Daemon)-2496ED.svg)](templates/pool/flow)
 [![Topology: NUMA & L3](https://img.shields.io/badge/Topology-NUMA%20%7C%20L3%20CCD%20%7C%20Cores-orange.svg)](templates/pool/beat)
 [![Website: currygpu.com](https://img.shields.io/badge/Website-currygpu.com-1D428A.svg)](https://currygpu.com)
@@ -22,7 +22,7 @@ Running heavy builds, RTL simulations, regression suites, and multi-agent develo
 3. **Dirty working trees**: Ad-hoc build outputs pollute source directories, breaking reproducibility and cross-machine syncing.
 4. **Documentation drift**: Architecture notes, TODO trackers, and fleet status pages rot in external wikis as soon as code moves forward.
 
-`curryFlow` (`v0.2.0`) solves these with a lightweight, self-contained, daemon-free toolchain:
+`curryFlow` (`v0.3.0`) solves these with a lightweight, self-contained, daemon-free toolchain:
 
 - **Zero-Daemon Pure-Docker Topology Scheduling (`flow`)**: Coordinates job slots via SSH + a single remote `flock` ledger, dynamically slicing NUMA-, L3-CCD-, and physical-core-aligned `cpuset` partitions from each host's authorized CPU pool to launch ephemeral Docker containers. Containers release resources automatically on exit, and `flow cancel` cleanly reaps the entire cgroup process tree with zero orphan processes.
 - **Strict Shared-Host Resource Boundaries**: Each node declares its authorized `pool.cpus`, aggregate `pool.mem` ceiling, and exclusive `pool.gpus` in your private `machines` inventory. `flow` guarantees non-overlapping CPU sets and bounded memory sums across concurrent jobs, supporting both named slot presets (`--slot s0`) and ad-hoc dynamic sizing (`--threads N --mem X`).
@@ -190,7 +190,7 @@ Run the built-in acceptance script from the repository root to verify documentat
 ```text
 .
 ├── LICENSE                     # MIT License
-├── VERSION                     # Semantic version (0.2.0)
+├── VERSION                     # Semantic version (0.3.0)
 ├── README.md                   # Chinese README
 ├── README_EN.md                # English README
 ├── SKILL.md                    # Multi-machine & Agent workflow specification

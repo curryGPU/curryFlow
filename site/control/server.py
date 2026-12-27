@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""CurryFlow control frontend for Orca-launched monitor agents.
+"""CurryFlow control frontend proxy for curryPlan and Orca monitor agents.
 
-This is a CurryFlow daemon control frontend. It provides run monitoring, control
-commands, event streaming and a daemon-state answer context for an Orca monitor Agent.
+Transparently proxies /cf/* to the local CurryFlow daemon's /api/v1/* endpoints
+(including SSE event streams, RLCR/Relay rounds, specs, logs, and commands).
 """
 from __future__ import annotations
 
 import json
 import os
 import secrets
-import subprocess
-import threading
 import time
 import urllib.error
 import urllib.parse
@@ -57,9 +55,10 @@ def daemon_request(method: str, path: str, body: dict[str, Any] | None = None, t
     url = base + path
     data = json.dumps(body).encode() if body is not None else None
     headers = {"Accept": "application/json"}
+    if key:
+        headers["X-CF-Service-Key"] = key
     if data is not None:
         headers["Content-Type"] = "application/json"
-        headers["X-CF-Service-Key"] = key
     if key:
         separator = "&" if "?" in url else "?"
         url += separator + urllib.parse.urlencode({"key": key})
@@ -82,41 +81,20 @@ def daemon_request(method: str, path: str, body: dict[str, Any] | None = None, t
 def daemon_stream(path: str):
     base, key = daemon_config()
     url = base + path
+    headers = {"Accept": "text/event-stream"}
     if key:
+        headers["X-CF-Service-Key"] = key
         separator = "&" if "?" in url else "?"
         url += separator + urllib.parse.urlencode({"key": key})
-    request = urllib.request.Request(url, headers={"Accept": "text/event-stream"}, method="GET")
+    request = urllib.request.Request(url, headers=headers, method="GET")
     return urllib.request.urlopen(request, timeout=30)
 
 
 def daemon_context() -> dict[str, Any]:
-    def compact_run(run: dict[str, Any]) -> dict[str, Any]:
-        return {key: run.get(key) for key in ("id", "status", "kind", "flow", "task", "source_ref", "executor", "project", "error", "updated_at")}
-
-    context: dict[str, Any] = {}
-    status, payload = daemon_request("GET", "/api/v1/runs?limit=40")
-    context["runs"] = {"runs": [compact_run(row) for row in payload.get("runs", [])]} if status == 200 else {"error": payload.get("error", status)}
-    status, payload = daemon_request("GET", "/api/v1/queue")
-    context["queue"] = {"queue": [compact_run(row) for row in payload.get("queue", [])]} if status == 200 else {"error": payload.get("error", status)}
-    status, payload = daemon_request("GET", "/api/v1/machines")
+    status, payload = daemon_request("GET", "/api/v1/overview")
     if status == 200:
-        configured = []
-        for machine in payload.get("configured", []):
-            pool = machine.get("pool") or {}
-            configured.append({"name": machine.get("name"), "host": machine.get("host"), "runtime": machine.get("runtime"),
-                               "closed": machine.get("closed"), "cpus": pool.get("cpus"), "mem": pool.get("mem"),
-                               "gpus": pool.get("gpus"), "slots": sorted((machine.get("slots") or {}).keys())})
-        runtime = payload.get("runtime") or {}
-        context["machines"] = {"configured": configured, "runtime": {
-            "available": runtime.get("available"), "running": len(runtime.get("running") or []),
-            "done": len(runtime.get("done") or []), "unreachable": runtime.get("unreachable", []),
-            "queue": len(runtime.get("queue") or []), "alerts": runtime.get("alerts", [])}}
-    else:
-        context["machines"] = {"error": payload.get("error", status)}
-    status, payload = daemon_request("GET", "/api/v1/agents")
-    context["agents"] = {"agents": [compact_run(row) for row in payload.get("agents", [])]} if status == 200 else {"error": payload.get("error", status)}
-    context["at"] = now()
-    return context
+        return {"at": now(), **payload}
+    return {"at": now(), "error": payload.get("error", status)}
 
 
 def load_conv(cid: str) -> dict[str, Any]:
@@ -141,12 +119,16 @@ def list_convs() -> list[dict[str, Any]]:
             conv = json.loads(path.read_text())
         except (OSError, ValueError):
             continue
-        rows.append({"id": conv["id"], "title": conv.get("title", "Monitor"), "updated": conv.get("updated", 0),
-                     "n": len(conv.get("messages", [])), "mode": conv.get("mode", "monitor")})
+        rows.append(
+            {
+                "id": conv["id"],
+                "title": conv.get("title", "Monitor"),
+                "updated": conv.get("updated", 0),
+                "n": len(conv.get("messages", [])),
+                "mode": conv.get("mode", "monitor"),
+            }
+        )
     return sorted(rows, key=lambda row: -row["updated"])
-
-
-
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -184,12 +166,19 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/")
         try:
-            if path == "" or path == "/":
-                return self.send_json(200, {"service": "curryflow-control", "provider": {"provider": "daemon-context", "available": True}, "daemon": daemon_config()[0]})
+            if path in {"", "/"}:
+                return self.send_json(
+                    200,
+                    {
+                        "service": "curryflow-control",
+                        "provider": {"provider": "daemon-context", "available": True},
+                        "daemon": daemon_config()[0],
+                    },
+                )
             if path == "/convs":
                 return self.send_json(200, list_convs())
             if path == "/provider":
-                return self.send_json(200, AGY.status())
+                return self.send_json(200, {"provider": "daemon-context", "available": True})
             if path == "/context":
                 return self.send_json(200, daemon_context())
             if path.startswith("/convs/"):
@@ -203,18 +192,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(500, {"error": str(exc)})
 
     def cf_get(self, path: str, query: str) -> None:
-        mapping = {"/cf/runs": "/api/v1/runs?limit=100", "/cf/queue": "/api/v1/queue",
-                   "/cf/machines": "/api/v1/machines", "/cf/agents": "/api/v1/agents",
-                   "/cf/audit": "/api/v1/audit"}
-        if path in mapping:
-            status, payload = daemon_request("GET", mapping[path])
-            return self.send_json(status, payload)
-        if path == "/cf/events":
-            status, payload = daemon_request("GET", "/api/v1/events?after=0")
-            return self.send_json(status, payload)
-        if path == "/cf/events/stream":
+        rel = path[len("/cf/"):]
+        upstream_path = f"/api/v1/{rel}" + (f"?{query}" if query else "")
+        if rel == "events/stream":
             try:
-                upstream = daemon_stream("/api/v1/events/stream?after=0")
+                upstream = daemon_stream(upstream_path)
             except (OSError, urllib.error.URLError) as exc:
                 return self.send_json(503, {"error": f"daemon stream unavailable: {type(exc).__name__}"})
             self.send_response(200)
@@ -234,44 +216,43 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 upstream.close()
             return
-        if path.startswith("/cf/runs/"):
-            rid = path.split("/", 3)[3]
-            status, payload = daemon_request("GET", f"/api/v1/runs/{urllib.parse.quote(rid)}")
-            return self.send_json(status, payload)
-        self.send_json(404, {"error": "unknown control route"})
+        status, payload = daemon_request("GET", upstream_path)
+        return self.send_json(status, payload)
 
     def do_POST(self) -> None:
         try:
-            path = urllib.parse.urlparse(self.path).path.rstrip("/")
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path.rstrip("/")
             body = self.body()
             if path == "/convs":
                 cid = secrets.token_hex(6)
-                conv = {"id": cid, "title": str(body.get("title") or "CurryFlow monitor")[:100],
-                        "mode": "monitor", "created": now(), "updated": now(), "messages": []}
+                conv = {
+                    "id": cid,
+                    "title": str(body.get("title") or "CurryFlow monitor")[:100],
+                    "mode": "monitor",
+                    "created": now(),
+                    "updated": now(),
+                    "messages": [],
+                }
                 save_conv(conv)
                 return self.send_json(201, conv)
             if path.startswith("/convs/") and path.endswith("/send"):
                 return self.send_message(path.split("/")[2], body)
             if path.startswith("/cf/"):
-                return self.cf_post(path, body)
+                return self.cf_post(path, parsed.query, body)
             return self.send_json(404, {"error": "not found"})
         except (ValueError, KeyError) as exc:
             self.send_json(400, {"error": str(exc)})
         except Exception as exc:
             self.send_json(500, {"error": str(exc)})
 
-    def cf_post(self, path: str, body: dict[str, Any]) -> None:
-        if path == "/cf/runs":
-            status, payload = daemon_request("POST", "/api/v1/runs", body)
-            return self.send_json(status, payload)
-        if path.startswith("/cf/runs/") and path.endswith("/command"):
-            rid = path.split("/", 3)[3]
-            action = str(body.get("action") or "")
-            request = {"action": action, "idempotency_key": body.get("idempotency_key") or f"control-{rid}-{now()}",
-                       "expected_version": body.get("expected_version")}
-            status, payload = daemon_request("POST", f"/api/v1/runs/{urllib.parse.quote(rid)}/commands", request)
-            return self.send_json(status, payload)
-        self.send_json(404, {"error": "unknown control route"})
+    def cf_post(self, path: str, query: str, body: dict[str, Any]) -> None:
+        rel = path[len("/cf/"):]
+        if rel.endswith("/command"):
+            rel = rel + "s"
+        upstream_path = f"/api/v1/{rel}" + (f"?{query}" if query else "")
+        status, payload = daemon_request("POST", upstream_path, body)
+        return self.send_json(status, payload)
 
     def send_message(self, cid: str, body: dict[str, Any]) -> None:
         conv = load_conv(cid)
@@ -282,16 +263,19 @@ class Handler(BaseHTTPRequestHandler):
         conv.setdefault("messages", []).append({"role": "user", "text": text, "at": now()})
         conv["messages"].append({"role": "context", "context": context, "at": now()})
         save_conv(conv)
-        ok = True
         answer = "我已读取 CurryFlow 当前状态。\n\n" + json.dumps(context, ensure_ascii=False, indent=2)
-        conv["messages"].append({"role": "assistant", "text": answer, "provider": "daemon-context", "ok": ok, "at": now()})
+        conv["messages"].append({"role": "assistant", "text": answer, "provider": "daemon-context", "ok": True, "at": now()})
         save_conv(conv)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "close")
         self.end_headers()
-        for event in ({"type": "context", "context": context}, {"type": "text", "text": answer, "ok": ok}, {"type": "done", "provider": "daemon-context"}):
+        for event in (
+            {"type": "context", "context": context},
+            {"type": "text", "text": answer, "ok": True},
+            {"type": "done", "provider": "daemon-context"},
+        ):
             self.wfile.write(("data: " + json.dumps(event, ensure_ascii=False) + "\n\n").encode())
             self.wfile.flush()
 
