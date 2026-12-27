@@ -81,9 +81,9 @@ bad_patterns = [
 ]
 errs = []
 for p in sorted(root.rglob("*")):
-    if ".git" in p.parts or ".build" in p.parts or p.is_dir():
+    if ".git" in p.parts or ".build" in p.parts or "__pycache__" in p.parts or p.is_dir():
         continue
-    if p.suffix in (".png", ".jpg", ".ico", ".webp") or p == pathlib.Path("ci/accept"):
+    if p.suffix in (".png", ".jpg", ".ico", ".webp", ".pyc") or p == pathlib.Path("ci/accept"):
         continue
     for ln_no, ln in enumerate(p.read_text(errors="ignore").splitlines(), 1):
         for kind, rx in bad_patterns:
