@@ -1,25 +1,26 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CurryFlow 控制面</title><meta name="cp-title" content="CurryFlow 控制面"><meta name="cp-say" content="统一的 Flow Runtime、daemon、Web、CLI 与 Control 控制面，记录运行请求、调度尝试、步骤证据和审计事件"><meta name="cp-kind" content="方案"><meta name="description" content="CurryFlow Flow Runtime、daemon 与 Web 控制面架构"></head><body>
-<p class="oneline" data-c="say">统一的 Flow Runtime、daemon、Web、CLI 与 Control 控制面，记录运行请求、调度尝试、步骤证据和审计事件</p>
-<h1>CurryFlow 控制面</h1>
-<p>控制面把 Web、CLI 和Control前端连接到同一个 daemon。每一次运行都有请求、调度尝试、步骤事件、证据和审计记录。</p>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CurryFlow 控制面</title><meta name="cp-title" content="CurryFlow 控制面"><meta name="cp-say" content="统一的 Flow Runtime、RLCR/Relay Agent 编排与机器池控制面，仓库外 spec.md 零污染，桌面与移动端自适应"><meta name="cp-kind" content="方案"><meta name="description" content="CurryFlow Flow Runtime、daemon、RLCR/Relay 编排与 Web 控制面架构"></head><body>
+<p class="oneline" data-c="say">统一的 Flow Runtime、RLCR/Relay Agent 编排与机器池控制面，仓库外 spec.md 零污染，桌面与移动端自适应</p>
+<h1>CurryFlow 控制面（v0.3.0）</h1>
+<p>控制面把 Web、CLI、curryPlan 前端与聊天会话连接到同一个 <code>cf daemon</code>，统一管理机器池作业（<code>flow</code>）、固定计划长任务（<code>rlcr</code>）和多模型接力（<code>relay</code>）。</p>
 <h2>架构</h2>
-<pre>Web / CLI / Control
+<pre>Web / 移动端 / CLI / CurryFlow Skill
       ↓
-cf daemon · SQLite · command broker · SSE events
+cf daemon · SQLite · durable commands · SSE events
       ↓
-Flow Runtime · Agent roles · budget · resume
+Flow Runtime · Out-of-tree spec.md · RLCR / Relay · Steer
       ↓
-flow queue / lease · Docker / native</pre>
-<h2>人类引用</h2>
-<p>用户选择 <code>main</code>、<code>latest-green</code>、<code>release:vX.Y.Z</code>、<code>train:current</code> 或已有运行 ID。系统自动生成不可变 revision set，完整提交号保留在内部审计记录。</p>
-<h2>Web 与 Control 控制</h2>
-<ul><li>Control 前端读取同一个 daemon，适合 Orca Agent 监控和问答上下文</li><li>Runs 页面启动、停止、重试、恢复和查看步骤树</li><li>Queue 页面查看阻塞原因和取消排队任务</li><li>Machines 页面查看机器配置和 flow 运行快照</li><li>Agents 页面查看 Agent Flow 并中止运行</li><li>Audit 页面查看控制操作记录</li></ul>
+flow queue / lease · Docker / native · reconcile_since 基线</pre>
+<h2>零仓库污染的任务文档</h2>
+<p><code>rlcr</code> 的 <code>plan.md</code> 与 <code>relay</code> 的 <code>TASK.md</code> 统一存放在 <code>~/.local/state/curryflow/runs/&lt;run-id&gt;/spec.md</code>，每轮通过内联 Prompt 投递给沙箱内 Agent，并在提交前经防污染闸门拦截任何误建文档。</p>
+<h2>界面与控制能力</h2>
+<ul><li>总览：顶部待拍板/告警条、活跃 Agent 与机器作业、全量机器池水位与专用槽位标注</li><li>Agent 编排：RLCR 轮次时间线与 AC 覆盖、Relay「已测事实」表、在线编辑仓库外 <code>spec.md</code>、人工 Steer 与暂停/恢复</li><li>机器作业：只展示干净命令与实时日志，自动跳过退役 CI 历史</li><li>机器池：CPU/内存进度条与交互式槽位胶囊，脱敏不暴露敏感配置</li><li>移动端：窄屏自动切换底部 5 键导航栏，浅色/深色双主题</li></ul>
 <h2>安全</h2>
-<p>控制命令通过 durable command queue 执行。写操作需要会话、CSRF、幂等键和版本检查。凭据和未脱敏脚本不会发送到浏览器。</p>
-<h2>当前命令</h2>
+<p>控制写操作通过 durable command queue 执行，带会话校验、CSRF、幂等键、版本检查与审计记录。凭据、SSH 参数和完整环境变量不发送到浏览器。</p>
+<h2>常用命令</h2>
 <pre>./bin/cf web
-./bin/cf run --source here -- ./ci/accept --stage syntax
-./bin/cf ci plan --cwd /path/to/project
-./bin/cf ci run --cwd /path/to/project --project sim --executor flow</pre>
+./bin/cf run --executor flow --project curryFlow --source here -- ci/accept --stage syntax
+./bin/cf rlcr start --name task --project curryFlow --cwd . --builder claude --reviewer codex
+./bin/cf relay start --name opt --project curryFlow --cwd . --agents codex,agy
+./bin/cf reset</pre>
 </body></html>

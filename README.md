@@ -5,7 +5,7 @@
 **中文** | [English](README_EN.md) | [官网 currygpu.com](https://currygpu.com) | [知乎专栏](https://www.zhihu.com/column/c_2045062272595318728)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version: v0.2.0](https://img.shields.io/badge/Version-v0.2.0-008080.svg)](VERSION)
+[![Version: v0.3.0](https://img.shields.io/badge/Version-v0.3.0-008080.svg)](VERSION)
 [![Runtime: Pure Docker](https://img.shields.io/badge/Runtime-Pure%20Docker%20(Zero%20Daemon)-2496ED.svg)](templates/pool/flow)
 [![Topology: NUMA & L3](https://img.shields.io/badge/Topology-NUMA%20%7C%20L3%20CCD%20%7C%20Cores-orange.svg)](templates/pool/beat)
 [![Website: currygpu.com](https://img.shields.io/badge/Website-currygpu.com-1D428A.svg)](https://currygpu.com)
@@ -15,15 +15,15 @@
 
 ## 控制面快速入口
 
-当前仓库提供一个可运行的控制面垂直切片。它把 Web、CLI 和Control 前端连接到同一套运行记录，支持 revision source、运行尝试、步骤事件、停止、重试、恢复、CI 计划和机器池执行器。
+当前仓库提供统一的控制面与 Agent 编排运行器，将机器池作业（`flow`）、按计划长任务（`rlcr`）与多模型接力（`relay`）接入同一个 `cf daemon`，并采用仓库外 `spec.md` 与提交前防污染闸门保证代码库洁净。
 
 ```sh
 ./bin/cf web
-./bin/cf run --source here -- ./ci/accept --stage syntax
+./bin/cf run --executor flow --project curryFlow --source here -- ci/accept --stage syntax
+./bin/cf rlcr start --name my-plan --project curryFlow --cwd . --builder claude --reviewer codex --accept "./ci/accept"
+./bin/cf relay start --name my-opt --project curryFlow --cwd . --agents codex,agy --accept "./ci/accept"
 ./bin/cf status
-./bin/cf inspect RUN-<id>
-./bin/cf ci plan --cwd /path/to/project
-./bin/cf ci run --cwd /path/to/project --project sim --executor flow
+./bin/cf reset
 ```
 
 Web 控制面默认只监听本机地址。`site/control/server.py` 是同一 daemon 的 Control 前端，适合 Orca Agent 监控运行和问答。所有写操作通过命令队列执行，并带 CSRF、幂等键、版本检查和审计事件。
@@ -37,7 +37,7 @@ Web 控制面默认只监听本机地址。`site/control/server.py` 是同一 da
 3. **测试产物污染工作树**：不同工具把临时构建文件散落在源码目录，导致跨机器同步、增量编译与验收结果不可复现。
 4. **文档与代码脱节**：设计文档、待办清单与机器状态页散落在外部 Wiki，代码一改文档立刻过期。
 
-`curryFlow`（`v0.2.0`）提供一套轻量、自包含、无需远端 executor 守护进程的多机开发与调度基础设施：
+`curryFlow`（`v0.3.0`）提供一套轻量、自包含、无需远端 executor 守护进程的多机开发与调度基础设施：
 
 - **无常驻守护进程的纯 Docker 拓扑调度（`flow`）**：在发起端经 SSH 与目标机单文件 `flock` 完成互斥账本分配，结合目标机真实拓扑（Socket / NUMA / L3 CCD / 物理核与超线程兄弟核）动态切出缓存亲和的 `cpuset`，起一次性 Docker 容器执行作业；容器退出自动归还资源，取消作业（`flow cancel`）经 cgroup 一键回收整棵进程树，零孤儿进程。
 - **严守共享机授权边界**：每台机器在私有 `machines` 清单中声明允许调度的授权核池（`pool.cpus`）、总内存上限（`pool.mem`）与独占 GPU 列表（`pool.gpus`）；`flow` 严格保证所有在跑容器的核集互不重叠、内存配额总和不越界，并兼容命名槽位预设（`--slot s0`）与动态按需申核（`--threads N --mem X`）混用。
@@ -207,7 +207,7 @@ chmod +x ./ci/accept ./tools/publish-docs
 ```text
 .
 ├── LICENSE                     # MIT 开源许可协议
-├── VERSION                     # 语义化版本号（0.2.0）
+├── VERSION                     # 语义化版本号（0.3.0）
 ├── README.md                   # 中文说明文档
 ├── README_EN.md                # 英文说明文档
 ├── SKILL.md                    # 多机开发流程与 Agent 协作完整规范

@@ -42,9 +42,19 @@ run_syntax() {
     tools/publish-docs
     templates/project/publish-docs
     templates/pool/flow
-    templates/pool/ci
     templates/pool/beat
     templates/pool/status
+    cf/__init__.py
+    cf/__main__.py
+    cf/agents.py
+    cf/ci.py
+    cf/cli.py
+    cf/flows.py
+    cf/machines.py
+    cf/reconcile.py
+    cf/runtime.py
+    cf/server.py
+    cf/store.py
     site/control/server.py
     site/dsh/bridge.py
     site/server/gen_catalog.py

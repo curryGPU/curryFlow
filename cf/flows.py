@@ -16,6 +16,7 @@ class FlowSpec:
     description: str
     function: Callable[..., Any] | None = None
     source: str = "builtin"
+    kind: str = "flow"
 
 
 @dataclass
@@ -42,9 +43,11 @@ class FlowRegistry:
 
     def list(self) -> list[FlowSpec]:
         specs = [
-            FlowSpec("shell", "Run one controlled command", source="builtin"),
-            FlowSpec("ci", "Run project ci/accept stages", source="builtin"),
-            FlowSpec("agent-flow", "Agent Flow placeholder with durable run state", source="builtin"),
+            FlowSpec("flow-job", "在机器池容器/槽位运行干净的编译或验收命令", source="builtin", kind="flow-job"),
+            FlowSpec("rlcr", "固定计划长任务：单一 Builder 持续推进 + 每轮全新只读 Reviewer", source="builtin", kind="rlcr"),
+            FlowSpec("relay", "多模型接力开发：每轮全新会话、仓库外 TASK.md、自动验收与存档回滚", source="builtin", kind="relay"),
+            FlowSpec("shell", "在本机运行受控命令并留档日志", source="builtin", kind="manual"),
+            FlowSpec("ci", "按项目 ci/accept --plan 分阶段执行验收", source="builtin", kind="ci"),
         ]
         for root in self.roots:
             if not root.is_dir():
@@ -62,7 +65,7 @@ class FlowRegistry:
                 for value in vars(module).values():
                     flow_spec = getattr(value, "__cf_flow__", None)
                     if isinstance(flow_spec, FlowSpec):
-                        specs.append(FlowSpec(flow_spec.name, flow_spec.description, flow_spec.function, str(path)))
+                        specs.append(FlowSpec(flow_spec.name, flow_spec.description, flow_spec.function, str(path), flow_spec.kind))
         return specs
 
     def get(self, name: str) -> FlowSpec | None:

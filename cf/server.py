@@ -5,27 +5,29 @@ import json
 import os
 import secrets
 import threading
-import time
 import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from .runtime import LocalRunner, RevisionResolver
+from .agents import AgentFlowRunner, templates_payload
+from .flows import FlowRegistry
 from .machines import MachineInventory
 from .reconcile import FlowReconciler
-from .flows import FlowRegistry
+from .runtime import LocalRunner, RevisionResolver
 from .store import Store
 
 
 class ControlPlane:
-    def __init__(self, store: Store | None = None):
+    def __init__(self, store: Store | None = None, *, start_reconciler: bool = True):
         self.store = store or Store()
         self.resolver = RevisionResolver(self.store)
         self.runner = LocalRunner(self.store)
+        self.agents = AgentFlowRunner(self.store)
         self.machines = MachineInventory()
         self.flows = FlowRegistry()
         self.reconciler = FlowReconciler(self.store)
-        self.reconciler.start()
+        if start_reconciler:
+            self.reconciler.start()
         key_file = self.store.root / "web.key"
         configured = os.environ.get("CF_WEB_KEY")
         if configured:
@@ -52,17 +54,29 @@ class ControlPlane:
             try:
                 action = command["action"]
                 run_id = command.get("run_id")
+                payload = command.get("payload") or {}
                 expected = command.get("expected_version")
+                run = self.store.get_run(run_id) if run_id else None
                 if expected is not None and run_id:
-                    current = self.store.get_run(run_id)
-                    if not current or current["version"] != expected:
+                    if not run or run["version"] != expected:
                         raise ValueError(f"version conflict for {run_id}")
+                is_agent = bool(run and run.get("kind") in {"rlcr", "relay"})
                 if action == "stop" and run_id:
-                    result = self.runner.stop(run_id)
+                    result = self.agents.stop(run_id) if is_agent else self.runner.stop(run_id)
+                elif action == "pause" and run_id and is_agent:
+                    result = self.agents.pause(run_id)
                 elif action in {"retry", "resume"} and run_id:
-                    result = self.runner.retry(run_id)
+                    result = self.agents.resume(run_id) if is_agent else self.runner.retry(run_id)
                 elif action == "start" and run_id:
-                    result = self.runner.start(run_id)
+                    result = self.agents.start(run_id) if is_agent else self.runner.start(run_id)
+                elif action == "steer" and run_id and is_agent:
+                    msg = str(payload.get("message") or "").strip()
+                    if not msg:
+                        raise ValueError("steer message is required")
+                    result = self.agents.steer(run_id, msg, actor="web", auto_resume=bool(payload.get("auto_resume", False)))
+                elif action == "update_spec" and run_id and is_agent:
+                    content = str(payload.get("content") or "")
+                    result = self.agents.update_spec(run_id, content, actor="web")
                 else:
                     raise ValueError(f"unsupported command {action}")
                 self.store.add_audit("web", action, run_id, {"command_id": command["id"]})
@@ -71,19 +85,48 @@ class ControlPlane:
                 self.store.finish_command(command["id"], status="failed", result={"error": str(exc)})
 
     def create_run(self, payload: dict[str, Any]) -> dict[str, Any]:
+        kind = str(payload.get("kind") or payload.get("flow") or "manual").strip().lower()
+        if kind in {"rlcr", "relay"}:
+            run = self.agents.create_agent_run(payload)
+            return self.detail(run, include_files=True)
+
         cwd = str(Path(payload.get("cwd") or os.getcwd()).expanduser().resolve())
         source_ref = str(payload.get("source_ref") or "here")
         revision_id, resolved = self.resolver.resolve(source_ref, cwd)
         command = payload.get("command")
         if isinstance(command, str):
-            command = ["/bin/sh", "-lc", command]
+            command = command.strip()
+            if not command:
+                raise ValueError("command must be non-empty")
+            if payload.get("executor") == "flow":
+                import shlex
+                command = shlex.split(command)
+            else:
+                command = ["/bin/sh", "-lc", command]
         if not isinstance(command, list) or not command:
             raise ValueError("command must be a non-empty list or string")
+        cfg = {
+            "machine": payload.get("machine") or "",
+            "slot": payload.get("slot") or "",
+            "threads": payload.get("threads"),
+            "mem": payload.get("mem") or "",
+        }
+        clean_headline = " ".join(str(x) for x in command)
         run_id = self.store.create_run(
-            kind=str(payload.get("kind") or "manual"), flow=payload.get("flow"), task=payload.get("task"),
-            source_ref=source_ref, revision_set_id=revision_id, cwd=cwd, command=[str(x) for x in command],
-            budget=payload.get("budget") or {}, parent_run_id=payload.get("parent_run_id"), status="queued",
-            executor=str(payload.get("executor") or "local"), project=payload.get("project"),
+            kind="flow-job" if payload.get("executor") == "flow" and kind == "manual" else kind,
+            flow=payload.get("flow") or ("flow-job" if payload.get("executor") == "flow" else "shell"),
+            task=payload.get("task") or clean_headline,
+            source_ref=source_ref,
+            revision_set_id=revision_id,
+            cwd=cwd,
+            command=[str(x) for x in command],
+            budget=payload.get("budget") or {},
+            config=cfg,
+            summary={"headline": clean_headline, "machine": cfg["machine"] or None, "slot": cfg["slot"] or None},
+            parent_run_id=payload.get("parent_run_id"),
+            status="queued",
+            executor=str(payload.get("executor") or "local"),
+            project=payload.get("project"),
         )
         run = self.store.get_run(run_id) or {}
         run["revision"] = resolved
@@ -92,24 +135,56 @@ class ControlPlane:
             run = self.store.get_run(run_id) or run
         return self.detail(run)
 
-    def detail(self, run: dict[str, Any]) -> dict[str, Any]:
-        run = dict(run)
-        run["attempts"] = self.store.list_attempts(run["id"])
-        run["steps"] = self.store.list_steps(run["id"])
-        if run.get("revision_set_id"):
-            rev = self.store.get_revision_set(run["revision_set_id"])
-            run["revision"] = rev.get("resolved") if rev else None
-        return run
+    def detail(self, run: dict[str, Any], *, include_files: bool = False) -> dict[str, Any]:
+        out = dict(run)
+        out["attempts"] = self.store.list_attempts(out["id"])
+        out["steps"] = self.store.list_steps(out["id"])
+        if out.get("kind") in {"rlcr", "relay"}:
+            out["rounds"] = self.store.list_rounds(out["id"])
+            if include_files:
+                ws = self.agents.workspace(out["id"])
+                out["spec"] = ws.read_spec()
+                out["spec_orig"] = ws.read_spec_orig()
+                out["spec_path"] = str(ws.spec_path)
+                out["tracker"] = ws.read_tracker() if out["kind"] == "rlcr" else ""
+                out["steers"] = ws.list_steers()
+                out["files"] = ws.list_files()
+        if out.get("revision_set_id"):
+            rev = self.store.get_revision_set(out["revision_set_id"])
+            out["revision"] = rev.get("resolved") if rev else None
+        return out
+
+    def overview(self) -> dict[str, Any]:
+        runs = [self.detail(r) for r in self.store.list_runs(limit=100)]
+        counts = self.store.run_counts()
+        agent_runs = [r for r in runs if r.get("kind") in {"rlcr", "relay"}]
+        job_runs = [r for r in runs if r.get("kind") not in {"rlcr", "relay"}]
+        needs_human = [r for r in agent_runs if r.get("status") == "needs_human"]
+        active_agents = [r for r in agent_runs if r.get("status") in {"running", "queued", "paused", "needs_human"}]
+        active_jobs = [r for r in job_runs if r.get("status") in {"running", "queued"}]
+        machines = self.machines.summary()
+        return {
+            "total": sum(counts.values()),
+            "counts": counts,
+            "reconcile_since": self.store.get_meta("reconcile_since", 0),
+            "needs_human": needs_human,
+            "active_agents": active_agents,
+            "active_jobs": active_jobs,
+            "agents": agent_runs[:40],
+            "jobs": job_runs[:60],
+            "machines": machines,
+        }
 
     def shutdown(self) -> None:
         self._stop.set()
         self.reconciler.stop()
+        self.agents.shutdown()
         self.runner.shutdown()
         self.store.close()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    server_version = "CurryFlowControl/0.1"
+    server_version = "CurryFlowControl/0.2"
 
     @property
     def app(self) -> ControlPlane:
@@ -130,6 +205,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if os.environ.get("CF_WEB_AUTH") == "none":
             return True
         if self._cookie("cf_session") == self.app.key:
+            return True
+        if self.headers.get("X-CF-Service-Key") == self.app.key:
             return True
         return query.get("key", [None])[0] == self.app.key
 
@@ -183,7 +260,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Set-Cookie", f"cf_csrf={self.app.csrf}; Path=/; SameSite=Strict")
                 self.end_headers()
             return
-        if parsed.path == "/" or parsed.path == "/index.html":
+        if parsed.path in {"/", "/index.html"}:
             if not self._authorized(query):
                 self._json(401, {"error": "open the URL printed by cf web"})
                 return
@@ -200,34 +277,68 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if not parsed.path.startswith("/api/v1/") or not self._api_guard(query):
             return
-        path = parsed.path.removeprefix("/api/v1/").strip("/")
+        path = parsed.path[len("/api/v1/"):].strip("/")
         if path == "session":
-            self._json(200, {"csrf": self.app.csrf, "capabilities": ["run", "stop", "retry", "resume"]})
+            self._json(200, {"csrf": self.app.csrf, "capabilities": ["run", "stop", "pause", "retry", "resume", "steer", "update_spec", "reset"]})
+        elif path == "overview":
+            self._json(200, self.app.overview())
+        elif path == "templates":
+            self._json(200, templates_payload())
         elif path == "runs":
             limit = min(int(query.get("limit", [100])[0]), 500)
             status = query.get("status", [None])[0]
+            kind = query.get("kind", [None])[0]
             counts = self.app.store.run_counts()
-            self._json(200, {"runs": [self.app.detail(x) for x in self.app.store.list_runs(limit=limit, status=status)],
-                             "total": sum(counts.values()), "counts": counts})
+            self._json(
+                200,
+                {
+                    "runs": [self.app.detail(x) for x in self.app.store.list_runs(limit=limit, status=status, kind=kind)],
+                    "total": sum(counts.values()),
+                    "counts": counts,
+                },
+            )
         elif path.startswith("runs/") and path.endswith("/logs"):
             rid = path.split("/", 2)[1]
-            log_path = self.app.store.root / "runs" / rid / "stdout.log"
-            if not log_path.is_file():
-                self._json(404, {"error": "log_not_found"})
+            run = self.app.store.get_run(rid)
+            if not run:
+                self._json(404, {"error": "not_found"})
                 return
-            text = log_path.read_text(errors="replace")[-2_000_000:]
-            self._json(200, {"run_id": rid, "log": text, "truncated": log_path.stat().st_size > 2_000_000})
+            log_path = self.app.store.root / "runs" / rid / "stdout.log"
+            if log_path.is_file():
+                text = log_path.read_text(errors="replace")[-1_000_000:]
+                self._json(200, {"run_id": rid, "log": text, "truncated": log_path.stat().st_size > 1_000_000})
+                return
+            ext = self.app.runner.fetch_external_log(run)
+            if ext is not None:
+                self._json(200, {"run_id": rid, "log": ext[-1_000_000:], "truncated": False})
+                return
+            self._json(200, {"run_id": rid, "log": "", "truncated": False})
+        elif path.startswith("runs/") and path.endswith("/artifact"):
+            rid = path.split("/", 2)[1]
+            rel = query.get("path", [""])[0]
+            if not rel:
+                self._json(400, {"error": "path query is required"})
+                return
+            content = self.app.agents.workspace(rid).read_artifact(rel)
+            if content is None:
+                self._json(404, {"error": "artifact_not_found"})
+                return
+            self._json(200, {"run_id": rid, "path": rel, "content": content})
         elif path.startswith("runs/"):
             rid = path.split("/", 2)[1]
             run = self.app.store.get_run(rid)
-            self._json(200, self.app.detail(run) if run else {"error": "not_found"})
+            if not run:
+                self._json(404, {"error": "not_found"})
+                return
+            self._json(200, self.app.detail(run, include_files=True))
         elif path == "flows":
-            self._json(200, {"flows": [{"name": x.name, "description": x.description, "source": x.source} for x in self.app.flows.list()]})
+            self._json(200, {"flows": [{"name": x.name, "description": x.description, "source": x.source, "kind": x.kind} for x in self.app.flows.list()]})
         elif path == "queue":
             runs = self.app.store.list_runs(limit=500)
-            self._json(200, {"queue": [self.app.detail(r) for r in runs if r["status"] in {"queued", "running", "blocked", "stalled"}]})
+            self._json(200, {"queue": [self.app.detail(r) for r in runs if r["status"] in {"queued", "running", "blocked", "stalled", "needs_human"}]})
         elif path == "machines":
-            self._json(200, {"configured": self.app.machines.list(), "runtime": self.app.machines.flow_ls()})
+            summary = self.app.machines.summary()
+            self._json(200, {**summary, "configured": self.app.machines.list()})
         elif path == "agents":
             runs = self.app.store.list_runs(limit=500)
             self._json(200, {"agents": [self.app.detail(r) for r in runs if r.get("kind") in {"agent-flow", "agent", "rlcr", "relay"}]})
@@ -238,11 +349,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not rid:
                 self._json(400, {"error": "run query is required"})
                 return
-            base = self.app.store.root / "runs" / rid
-            files = []
-            if base.is_dir():
-                files = [str(p.relative_to(base)) for p in base.rglob("*") if p.is_file()]
-            self._json(200, {"run_id": rid, "files": files})
+            self._json(200, {"run_id": rid, "files": self.app.agents.workspace(rid).list_files()})
         elif path == "events":
             after = int(query.get("after", [0])[0])
             self._json(200, {"events": self.app.store.events_after(after), "latest": self.app.store.latest_event_seq()})
@@ -250,7 +357,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._stream_events(query)
         else:
             self._json(404, {"error": "not_found"})
-
 
     def _stream_events(self, query: dict[str, list[str]]) -> None:
         after_header = self.headers.get("Last-Event-ID")
@@ -281,17 +387,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         try:
             body = self._body()
-            path = parsed.path.removeprefix("/api/v1/").strip("/")
+            path = parsed.path[len("/api/v1/"):].strip("/")
             if path == "runs":
                 self._json(201, self.app.create_run(body))
                 return
-            if path.startswith("runs/") and path.endswith("/commands"):
+            if path == "system/reset":
+                result = self.app.store.reset_history()
+                self._json(200, result)
+                return
+            if path.startswith("runs/") and path.endswith("/rounds"):
+                rid = path.split("/", 2)[1]
+                self._json(200, self.app.agents.record_round(rid, body))
+                return
+            if path.startswith("runs/") and (path.endswith("/commands") or path.endswith("/command")):
                 rid = path.split("/", 2)[1]
                 action = str(body.get("action") or "")
-                if action not in {"stop", "retry", "resume"}:
-                    raise ValueError("unsupported action")
+                if action not in {"stop", "pause", "retry", "resume", "start", "steer", "update_spec"}:
+                    raise ValueError(f"unsupported action: {action}")
                 idem = str(body.get("idempotency_key") or secrets.token_hex(12))
-                command = self.app.store.submit_command(action, run_id=rid, payload=body, idempotency_key=idem, expected_version=body.get("expected_version"))
+                command = self.app.store.submit_command(
+                    action,
+                    run_id=rid,
+                    payload=body,
+                    idempotency_key=idem,
+                    expected_version=body.get("expected_version"),
+                )
                 self._json(202, command)
                 return
             self._json(404, {"error": "not_found"})
@@ -299,9 +419,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(400, {"error": str(exc)})
         except Exception as exc:
             self._json(500, {"error": str(exc)})
-
-    def do_GET_sse(self) -> None:
-        return
 
 
 class ThreadingControlServer(http.server.ThreadingHTTPServer):

@@ -2,17 +2,21 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
 from .store import Store, now
 
 
+_RETIRED_CI_RE = re.compile(r"(?:^|\s)OF_CI=yes\b|^#\s*ci\s+[^:]+:\s*(?:fetch|run)\b", re.MULTILINE)
+_STAGE_RE = re.compile(r"ci/accept\s+--stages?[ =]([\w,-]+)")
+
+
 class FlowReconciler:
-    """Imports jobs submitted directly through the existing machines/flow CLI."""
+    """Imports active and post-baseline jobs submitted through machines/flow."""
 
     def __init__(self, store: Store, interval: float = 15.0):
         self.store = store
@@ -25,7 +29,8 @@ class FlowReconciler:
 
     def stop(self) -> None:
         self.stop_event.set()
-        self.thread.join(timeout=2)
+        if self.thread.is_alive():
+            self.thread.join(timeout=2)
 
     def _flow_path(self) -> str:
         return os.environ.get("CF_FLOW_BIN") or str(Path.home() / "curryflow/machines/flow")
@@ -62,41 +67,42 @@ class FlowReconciler:
         return "passed" if code == 0 else "code_failed"
 
     @staticmethod
-    def _ci_labels(job: dict[str, Any]) -> tuple[str | None, str | None]:
-        """Extract the human-facing CI phase and job from flow's shell summary."""
-        command = str(job.get("cmd") or "")
-        phase = job.get("phase")
-        name = job.get("job")
-        if not phase or not name:
-            import re
-            match = re.search(r"PHASE=([^\s]+)\s+JOB=([^\s]+)", command)
-            if match:
-                phase = phase or match.group(1)
-                name = name or match.group(2)
-        if not name:
-            import re
-            match = re.search(r"#\s*ci\s+([^:]+):", command)
-            if match:
-                name = match.group(1).strip()
-        return (str(phase) if phase else None, str(name) if name else None)
+    def is_retired_ci_job(job: dict[str, Any]) -> bool:
+        raw = str(job.get("cmd") or "")
+        return bool(_RETIRED_CI_RE.search(raw))
 
-    def _summary_command(self, job: dict[str, Any], machine: str) -> str:
-        phase, name = self._ci_labels(job)
-        if name:
-            return f"ci {name}" + (f" · {phase}" if phase else "")
-        command = str(job.get("cmd") or job.get("last") or "flow job")
-        return command.splitlines()[0][:240]
+    @staticmethod
+    def clean_command(job: dict[str, Any]) -> str:
+        raw = str(job.get("cmd") or job.get("last") or "flow job").strip()
+        stages = _STAGE_RE.findall(raw)
+        if stages:
+            uniq = list(dict.fromkeys(stages))
+            return f"ci/accept --stage {','.join(uniq)}"
+        # Strip shell wrappers and boilerplate setup lines to surface the real command.
+        stripped = re.sub(r"^\s*(?:ba|z)?sh\s+-l?c\s+['\"]?", "", raw)
+        for line in stripped.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith(("#", "export ", "set ")) or re.match(r"^[A-Z_][A-Z0-9_]*=", line):
+                continue
+            return line[:220]
+        return raw.splitlines()[0][:220] if raw else "flow job"
 
     def reconcile(self) -> int:
         snapshot = self.snapshot()
         if not snapshot:
             return 0
+        since = float(self.store.get_meta("reconcile_since", 0) or 0)
         imported = 0
-        running_ids = set()
         for job in list(snapshot.get("running") or []):
             imported += self._upsert(job, running=True)
-            running_ids.add(self._run_id(job))
         for job in list(snapshot.get("done") or []):
+            if self.is_retired_ci_job(job):
+                continue
+            job_ts = float(job.get("end") or job.get("start") or 0)
+            if since > 0 and job_ts > 0 and job_ts < since:
+                continue
             imported += self._upsert(job, running=False)
         return imported
 
@@ -104,68 +110,111 @@ class FlowReconciler:
         rid = self._run_id(job)
         existing = self.store.get_run(rid)
         status = self._status(job, running)
-        command = [str(job.get("cmd") or job.get("last") or "flow job")]
+        raw_cmd = str(job.get("cmd") or job.get("last") or "flow job")
+        clean_cmd = self.clean_command(job)
         machine = str(job.get("machine") or "unknown")
         project = str(job.get("project") or "")
-        phase, job_name = self._ci_labels(job)
-        summary_command = self._summary_command(job, machine)
         source_ref = f"flow:{machine}:{job.get('id', 'unknown')}"
         detail = {
-            "source": "flow ls --json",
+            "source": "flow",
             "machine": machine,
             "slot": job.get("slot"),
             "cpus": job.get("cpus"),
             "mem": job.get("mem"),
+            "mem_peak": job.get("peak") or job.get("mem_peak"),
             "commit": job.get("commit"),
             "flow_id": job.get("id"),
             "reason": job.get("reason"),
             "note": job.get("note"),
             "last": job.get("last"),
-            "log": job.get("log"),
             "started_at": job.get("start"),
             "ended_at": job.get("end"),
             "secs": job.get("secs"),
-            "phase": phase,
-            "job": job_name,
-            "raw_cmd": job.get("cmd"),
-            "summary": summary_command,
+            "clean_cmd": clean_cmd,
+            "raw_cmd": raw_cmd,
         }
         flow_start = job.get("start") or now()
         flow_end = job.get("end")
         flow_updated = flow_end or (now() if running else flow_start)
+        summary = {
+            "headline": clean_cmd,
+            "machine": machine,
+            "slot": job.get("slot"),
+            "cpus": job.get("cpus"),
+            "mem": job.get("mem"),
+            "last": job.get("last"),
+            "commit": (str(job.get("commit") or "")[:9] or None),
+        }
         if existing is None:
-            revision_id = self.store.create_revision_set(source_ref, {"source": "flow", **detail})
-            self.store.create_run(kind="flow-external", flow="flow", task=project or "external flow job",
-                                  source_ref=source_ref, revision_set_id=revision_id, cwd="/", command=[summary_command],
-                                  status=status, executor="flow", project=project, run_id=rid)
+            revision_id = self.store.create_revision_set(
+                source_ref,
+                {"source": "flow", "machine": machine, "slot": job.get("slot"), "commit": job.get("commit")},
+            )
+            self.store.create_run(
+                kind="flow-external",
+                flow="flow-job",
+                task=clean_cmd,
+                source_ref=source_ref,
+                revision_set_id=revision_id,
+                cwd=project or "/",
+                command=[clean_cmd],
+                summary=summary,
+                status=status,
+                executor="flow",
+                project=project,
+                run_id=rid,
+            )
             self.store.set_run_times(rid, created_at=flow_start, updated_at=flow_updated, ended_at=flow_end)
             attempt = self.store.create_attempt(rid, requested={"executor": "flow", "machine": machine}, machine=machine, slot=job.get("slot"))
-            self.store.update_attempt(attempt["id"], status=status, started_at=job.get("start") or now(), ended_at=job.get("end"),
-                                      actual_json={"cpus": job.get("cpus"), "mem": job.get("mem"), "code": job.get("code"), "reason": job.get("reason")})
-            step = self.store.create_step(rid, attempt_id=attempt["id"], name="flow job", step_type="flow_job",
-                                          argv=command, display_cmd=summary_command, detail=detail, status=status)
+            self.store.update_attempt(
+                attempt["id"],
+                status=status,
+                started_at=job.get("start") or now(),
+                ended_at=job.get("end"),
+                actual_json={"cpus": job.get("cpus"), "mem": job.get("mem"), "code": job.get("code"), "reason": job.get("reason")},
+            )
+            step = self.store.create_step(
+                rid,
+                attempt_id=attempt["id"],
+                name="flow job",
+                step_type="flow_job",
+                argv=[raw_cmd],
+                display_cmd=clean_cmd,
+                detail=detail,
+                status=status,
+            )
             self.store.update_step(step, started_at=job.get("start") or now(), ended_at=job.get("end"), exit_code=job.get("code"), detail_json=detail)
             return 1
+
         self.store.set_run_times(rid, created_at=flow_start, updated_at=flow_updated, ended_at=flow_end)
         attempts = self.store.list_attempts(rid)
         if attempts:
             attempt = attempts[-1]
             actual = {"cpus": job.get("cpus"), "mem": job.get("mem"), "code": job.get("code"), "reason": job.get("reason")}
             if attempt.get("status") != status or attempt.get("actual") != actual or attempt.get("ended_at") != flow_end:
-                self.store.update_attempt(attempt["id"], status=status, ended_at=flow_end,
-                                          actual_json=actual, reason=job.get("reason"))
+                self.store.update_attempt(attempt["id"], status=status, ended_at=flow_end, actual_json=actual, reason=job.get("reason"))
         steps = self.store.list_steps(rid)
         if steps:
             step = steps[-1]
             if step.get("status") != status or step.get("detail") != detail or step.get("ended_at") != flow_end:
-                self.store.update_step(step["id"], status=status, ended_at=flow_end,
-                                       exit_code=job.get("code"), detail_json=detail)
-        if existing.get("status") != status:
-            self.store.update_run(rid, status=status, error=job.get("note") or job.get("reason"))
+                self.store.update_step(
+                    step["id"],
+                    status=status,
+                    ended_at=flow_end,
+                    exit_code=job.get("code"),
+                    display_cmd=clean_cmd,
+                    detail_json=detail,
+                )
+        if existing.get("status") != status or existing.get("summary") != summary:
+            self.store.update_run(rid, status=status, error=job.get("note") or job.get("reason"), summary=summary)
             return 1
         return 0
 
     def _loop(self) -> None:
+        try:
+            self.reconcile()
+        except Exception:
+            pass
         while not self.stop_event.wait(self.interval):
             try:
                 self.reconcile()

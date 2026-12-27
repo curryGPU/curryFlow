@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import json
 import os
 import shlex
 import shutil
-import subprocess
-import sys
 import socket
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -30,14 +28,14 @@ class RevisionResolver:
 
     def resolve(self, source_ref: str, cwd: str, base_revision_id: str | None = None) -> tuple[str, dict[str, Any]]:
         if source_ref.startswith("run:"):
-            parent = self.store.get_run(source_ref.removeprefix("run:"))
+            parent = self.store.get_run(source_ref[4:])
             if parent and parent.get("revision_set_id"):
                 rev = self.store.get_revision_set(parent["revision_set_id"])
                 if rev:
                     rid = self.store.create_revision_set(source_ref, rev.get("resolved") or {})
                     return rid, rev.get("resolved") or {}
         if source_ref.startswith("rev:"):
-            rev = self.store.get_revision_set(source_ref.removeprefix("rev:"))
+            rev = self.store.get_revision_set(source_ref[4:])
             if rev:
                 rid = self.store.create_revision_set(source_ref, rev.get("resolved") or {})
                 return rid, rev.get("resolved") or {}
@@ -68,9 +66,7 @@ class RevisionResolver:
             head = resolved or head
             mode = "tag"
         else:
-            target = source_ref
-            if source_ref == "latest-green":
-                target = "main"
+            target = "main" if source_ref == "latest-green" else source_ref
             resolved = self._git(cwd, "rev-parse", target)
             head = resolved or head
             mode = "ref"
@@ -94,7 +90,7 @@ class RevisionResolver:
 
 
 class LocalRunner:
-    """Runs one command per run and persists lifecycle events."""
+    """Runs one local command or machine-pool flow job per run and persists lifecycle events."""
 
     def __init__(self, store: Store):
         self.store = store
@@ -114,11 +110,17 @@ class LocalRunner:
             return self._start_flow(run)
         attempt = self.store.create_attempt(run_id, requested={"executor": "local"})
         aid = attempt["id"]
-        step = self.store.create_step(run_id, attempt_id=aid, name="command", step_type="shell", argv=run["command"], display_cmd=shlex.join(run["command"]))
-        sid = step
+        sid = self.store.create_step(
+            run_id,
+            attempt_id=aid,
+            name="command",
+            step_type="shell",
+            argv=run["command"],
+            display_cmd=shlex.join(run["command"]),
+        )
         self.store.update_attempt(aid, status="running", started_at=now())
         self.store.update_step(sid, status="running", started_at=now())
-        self.store.update_run(run_id, status="running")
+        self.store.update_run(run_id, status="running", clear_error=True)
         log_dir = self.store.root / "runs" / run_id
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / "stdout.log"
@@ -152,21 +154,48 @@ class LocalRunner:
         raise FileNotFoundError("CurryFlow flow executable not found")
 
     def _start_flow(self, run: dict[str, Any]) -> dict[str, Any]:
-        attempt = self.store.create_attempt(run["id"], requested={"executor": "flow", "project": run.get("project")})
+        cfg = run.get("config") or {}
+        machine_req = str(cfg.get("machine") or "").strip()
+        slot_req = str(cfg.get("slot") or "").strip()
+        threads_req = cfg.get("threads")
+        mem_req = str(cfg.get("mem") or "").strip()
+
+        attempt = self.store.create_attempt(
+            run["id"],
+            requested={"executor": "flow", "project": run.get("project"), "machine": machine_req or "auto", "slot": slot_req or None},
+            machine=machine_req or None,
+            slot=slot_req or None,
+        )
         aid = attempt["id"]
-        step_id = self.store.create_step(run["id"], attempt_id=aid, name="flow.submit", step_type="flow_job", argv=run["command"], display_cmd=shlex.join(run["command"]), detail={"executor": "flow"})
+        step_id = self.store.create_step(
+            run["id"],
+            attempt_id=aid,
+            name="flow.submit",
+            step_type="flow_job",
+            argv=run["command"],
+            display_cmd=shlex.join(run["command"]),
+            detail={"executor": "flow", "machine": machine_req or "auto", "slot": slot_req or None},
+        )
         self.store.update_attempt(aid, status="running", started_at=now())
         self.store.update_step(step_id, status="running", started_at=now())
-        self.store.update_run(run["id"], status="running")
+        self.store.update_run(run["id"], status="running", clear_error=True)
         try:
             flow = self._flow_path()
             base = [flow, "run", "--queue", "--no-wait", "--project", run.get("project") or Path(run["cwd"]).name]
+            if machine_req:
+                base += ["--machine", machine_req]
+            if slot_req:
+                base += ["--slot", slot_req]
+            if threads_req:
+                base += ["--threads", str(threads_req)]
+            if mem_req:
+                base += ["--mem", mem_req]
             revision = self.store.get_revision_set(run.get("revision_set_id")) if run.get("revision_set_id") else None
             resolved = (revision or {}).get("resolved") or {}
-            if resolved.get("head") and resolved.get("source_mode") != "worktree":
-                base += ["--commit", resolved["head"]]
-            else:
+            if run.get("source_ref") == "here" or resolved.get("source_mode") == "worktree" or not resolved.get("head"):
                 base += ["--here"]
+            else:
+                base += ["--commit", resolved["head"]]
             submit = subprocess.run(base + ["--", *run["command"]], cwd=run["cwd"], capture_output=True, text=True, timeout=120)
             output = (submit.stdout or "") + (submit.stderr or "")
             if submit.returncode != 0:
@@ -181,6 +210,7 @@ class LocalRunner:
                 remote_id, machine = machine, "queue"
             self._remote_jobs[run["id"]] = (machine, remote_id)
             self.store.update_attempt(aid, machine=machine, reason=None)
+            self.store.update_run(run["id"], merge_summary={"machine": machine, "slot": slot_req or None, "flow_job": job})
             self.store.append_event("flow_submitted", run_id=run["id"], attempt_id=aid, step_id=step_id, data={"job": job, "output": output[-1000:]})
             proc = subprocess.Popen([flow, "wait", job], cwd=run["cwd"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
             with self._lock:
@@ -235,6 +265,15 @@ class LocalRunner:
             self.store.append_event("process_stop_requested", run_id=run_id, data={"pid": proc.pid, "remote": remote})
             return self.store.update_run(run_id, status="cancelled")
         run = self.store.get_run(run_id)
+        if run and run.get("kind") == "flow-external":
+            # Allow cancelling external flow jobs directly via flow cancel.
+            src = str(run.get("source_ref") or "")
+            if src.startswith("flow:"):
+                try:
+                    subprocess.run([self._flow_path(), "cancel", src[5:]], timeout=30, capture_output=True)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            return self.store.update_run(run_id, status="cancelled")
         if run and run["status"] in {"queued", "running"}:
             return self.store.update_run(run_id, status="cancelled")
         return run or {}
@@ -243,11 +282,35 @@ class LocalRunner:
         run = self.store.get_run(run_id)
         if not run:
             raise KeyError(run_id)
-        child = self.store.create_run(kind=run["kind"], flow=run.get("flow"), task=run.get("task"), source_ref=run["source_ref"],
-                                      revision_set_id=run.get("revision_set_id"), cwd=run["cwd"], command=run["command"],
-                                      budget=run.get("budget"), parent_run_id=run_id, status="queued", executor=run.get("executor", "local"), project=run.get("project"))
+        child = self.store.create_run(
+            kind=run["kind"] if run["kind"] != "flow-external" else "flow-job",
+            flow=run.get("flow"),
+            task=run.get("task"),
+            source_ref="here" if run["kind"] == "flow-external" else run["source_ref"],
+            revision_set_id=run.get("revision_set_id"),
+            cwd=run["cwd"],
+            command=run["command"],
+            budget=run.get("budget"),
+            config=run.get("config"),
+            parent_run_id=run_id,
+            status="queued",
+            executor=run.get("executor", "local"),
+            project=run.get("project"),
+        )
         self.store.append_event("run_retry_created", run_id=child, data={"parent_run_id": run_id})
         return self.start(child)
+
+    def fetch_external_log(self, run: dict[str, Any], lines: int = 300) -> str | None:
+        src = str(run.get("source_ref") or "")
+        if not src.startswith("flow:"):
+            return None
+        try:
+            p = subprocess.run([self._flow_path(), "log", src[5:], "-n", str(lines)], capture_output=True, text=True, timeout=30)
+            if p.returncode == 0:
+                return p.stdout
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return None
 
     def shutdown(self) -> None:
         with self._lock:
