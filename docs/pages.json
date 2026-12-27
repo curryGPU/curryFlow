@@ -4,6 +4,11 @@
       "source": "docs/flow/index.html",
       "project": "curryplan",
       "page": "flow"
+    },
+    {
+      "source": "docs/control/index.html",
+      "project": "curryplan",
+      "page": "control"
     }
   ]
 }

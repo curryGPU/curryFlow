@@ -1,6 +1,6 @@
-# curryFlow：纯 Docker 拓扑感知多机算力池调度与同源工程文档基础设施
+# curryFlow：多机执行、Flow 控制面与同源工程文档基础设施
 
-零远端常驻守护进程（Zero Daemon）、基于 `SSH + flock + Docker cgroup` 的拓扑感知多机作业调度器、分阶段项目验收框架（`ci/accept`），以及与代码仓库自动保持同源的工程文档与机器监控站点（`curryPlan`）。
+底层机器执行继续使用 `SSH + flock + Docker cgroup`，上层新增 `cf daemon` 控制面、SQLite 运行记录、Web/CLI/Chat 多前端、Flow 编排、分阶段验收和同源 curryPlan 文档与机器监控。
 
 **中文** | [English](README_EN.md) | [官网 currygpu.com](https://currygpu.com) | [知乎专栏](https://www.zhihu.com/column/c_2045062272595318728)
 
@@ -12,6 +12,21 @@
 [![Zhihu: Column](https://img.shields.io/badge/Zhihu-%E7%9F%A5%E4%B9%8E%E4%B8%93%E6%A0%8F-0066FF.svg)](https://www.zhihu.com/column/c_2045062272595318728)
 
 ---
+
+## 控制面快速入口
+
+当前仓库提供一个可运行的控制面垂直切片。它把 Web、CLI 和后续 Chat 前端连接到同一套运行记录，支持 revision source、运行尝试、步骤事件、停止、重试、恢复、CI 计划和机器池执行器。
+
+```sh
+./bin/cf web
+./bin/cf run --source here -- ./ci/accept --stage syntax
+./bin/cf status
+./bin/cf inspect RUN-<id>
+./bin/cf ci plan --cwd /path/to/project
+./bin/cf ci run --cwd /path/to/project --project sim --executor flow
+```
+
+Web 控制面默认只监听本机地址。所有写操作通过命令队列执行，并带 CSRF、幂等键、版本检查和审计事件。
 
 ## 项目简介
 

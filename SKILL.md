@@ -262,3 +262,15 @@ machines 仓库（GitHub `curryflow-machines`，每台机器 clone 到 `~/curryf
 
 项目的架构文档（`docs/*/index.html`）和待办（`docs/*/todo.html`）直接存在项目仓库里，由 `docs/pages.json` 和 `tools/publish-docs`
 与 curryPlan 自动保持同源。页面排版规范（图表与表格优先、禁止大段文字、`<details>` 折叠历史排查明细）、发布与通知做法见 `curryplan.md`。
+
+## 统一控制面（新增）
+
+复杂运行由 `cf daemon` 持有，Web、CLI 和 Chat 是同一控制面的前端。不要让网页直接修改 JSON 或直接执行任意 shell。
+
+- `cf web` 提供 Runs、Start、Queue、Machines、Agents、Audit 和 Settings 控制页。
+- `cf run` 负责创建带 revision source 的运行，自动记录 revision set、attempt、step 和事件。
+- `cf ci plan` 读取项目自己的 `ci/accept --list --json` 与 `--plan`，不在 CurryFlow 重新维护阶段分级。
+- `cf ci run --executor flow` 通过机器池执行器跑 CI 阶段，`fetch` 与 `run` 的凭据隔离由 lease 适配器维护。
+- 控制写操作进入 durable command queue，带 idempotency key、expected version、CSRF 和审计记录。
+- `run.json` 与 `steps.jsonl` 是可读导出层，SQLite 是控制面状态和 reconciliation 索引。
+- Web 默认只监听本机。token、SSH 密钥、完整环境和未脱敏脚本不发送到浏览器。
