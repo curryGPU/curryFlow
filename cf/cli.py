@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import time
+import webbrowser
 from pathlib import Path
 
 from .runtime import LocalRunner, RevisionResolver
@@ -86,6 +87,8 @@ def main(argv: list[str] | None = None) -> int:
         app = ControlPlane()
         server, url = serve(args.host, args.port, app=app)
         print(url if args.sub == "web" else f"CurryFlow daemon listening at {url.split('/?')[0]}", flush=True)
+        if args.sub == "web" and not args.no_open:
+            webbrowser.open(url)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
