@@ -1,6 +1,6 @@
 # curryFlow：多机执行、Flow 控制面与同源工程文档基础设施
 
-底层机器执行继续使用 `SSH + flock + Docker cgroup`，上层新增 `cf daemon` 控制面、SQLite 运行记录、Web/CLI/Chat 多前端、Flow 编排、分阶段验收和同源 curryPlan 文档与机器监控。
+底层机器执行继续使用 `SSH + flock + Docker cgroup`，上层新增 `cf daemon` 控制面、SQLite 运行记录、Web/CLI/Control 多前端、Flow 编排、分阶段验收和同源 curryPlan 文档与机器监控。
 
 **中文** | [English](README_EN.md) | [官网 currygpu.com](https://currygpu.com) | [知乎专栏](https://www.zhihu.com/column/c_2045062272595318728)
 
@@ -15,7 +15,7 @@
 
 ## 控制面快速入口
 
-当前仓库提供一个可运行的控制面垂直切片。它把 Web、CLI 和后续 Chat 前端连接到同一套运行记录，支持 revision source、运行尝试、步骤事件、停止、重试、恢复、CI 计划和机器池执行器。
+当前仓库提供一个可运行的控制面垂直切片。它把 Web、CLI 和Control 前端连接到同一套运行记录，支持 revision source、运行尝试、步骤事件、停止、重试、恢复、CI 计划和机器池执行器。
 
 ```sh
 ./bin/cf web
@@ -26,7 +26,7 @@
 ./bin/cf ci run --cwd /path/to/project --project sim --executor flow
 ```
 
-Web 控制面默认只监听本机地址。`site/chat/server.py` 是同一 daemon 的 Chat 前端，适合 Orca Agent 监控运行和问答。所有写操作通过命令队列执行，并带 CSRF、幂等键、版本检查和审计事件。
+Web 控制面默认只监听本机地址。`site/control/server.py` 是同一 daemon 的 Control 前端，适合 Orca Agent 监控运行和问答。所有写操作通过命令队列执行，并带 CSRF、幂等键、版本检查和审计事件。
 
 ## 项目简介
 
@@ -86,7 +86,7 @@ Web 控制面默认只监听本机地址。`site/chat/server.py` 是同一 daemo
 | **标准构建容器** | [`templates/pool/container/`](templates/pool/container/) | 统一 Ubuntu 24.04 构建/仿真镜像（`Dockerfile`、`make-image.sh`、`make-tools.sh`、`bootstrap-colab.sh`），支持离线固定工具链挂载至 `/opt/tools` |
 | **分阶段验收骨架** | [`templates/ci/accept`](templates/ci/accept) | 项目级 `ci/accept` 模板，内置阶段执行、工作区 `.build/` 越界审计与 `--plan` 风险分级筛选 |
 | **文档校验与发布** | [`templates/project/publish-docs`](templates/project/publish-docs) & [`bin/planpub`](bin/planpub) | 校验仓库 `docs/pages.json` 与 HTML 元数据/相对链接，支持同源同步与独立页面发布 |
-| **工程文档看板** | [`site/`](site/) & [`templates/curryplan/`](templates/curryplan/) | 轻量级静态看板外壳（`shell/`）、评论/讨论/Web Push 后端（`server/`）、本地模型对话桥接（`chat/`）与只读源码问答桥接（`dsh/`） |
+| **工程文档看板** | [`site/`](site/) & [`templates/curryplan/`](templates/curryplan/) | 轻量级静态看板外壳（`shell/`）、评论/讨论/Web Push 后端（`server/`）、控制前端（`control/`）与只读源码问答桥接（`dsh/`） |
 | **Agent 协作指南** | [`SKILL.md`](SKILL.md) & [`curryplan.md`](curryplan.md) | 面向 AI Coding Agent 的多机开发流程引导、协调规则与文档排版规范 |
 
 ---
@@ -224,14 +224,14 @@ chmod +x ./ci/accept ./tools/publish-docs
 ├── templates/
 │   ├── ci/accept               # 项目级分阶段验收模板
 │   ├── project/                # AGENTS.md / .gitignore / publish-docs 项目模板
-│   ├── curryplan/              # 通用页 / 方案页 / 机器监控页 / 本地聊天页骨架
+│   ├── curryplan/              # 通用页 / 方案页 / 机器监控页 / 控制前端骨架
 │   └── pool/                   # flow / beat / status / mac-agents 与标准构建容器
 └── site/
     ├── shell/                  # 静态看板前端外壳、主题样式与 Service Worker
     ├── server/                 # 评论、讨论、Web Push（RFC 8291/8292）后端
-    ├── chat/                   # 本地多模态模型与 Agent 会话桥接
+    ├── control/                 # CurryFlow daemon 控制前端
     ├── dsh/                    # bwrap 只读沙箱源码问答桥接
-    └── test/                   # Web Push 与聊天页面端到端测试套件
+    └── test/                   # Web Push 与控制面端到端测试套件
 ```
 
 ---

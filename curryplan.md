@@ -103,31 +103,36 @@ curryPlan 能往手机推通知（标准 Web Push）：机器告警、作业完�
   ssh "$CURRYPLAN_SSH" '~/curry-site/notify "标题" "正文" [url] [--tag 名字]'
   ```
 
-## 聊天页（工具 / 本地模型）
+## CurryFlow 控制前端
 
-`/curryplan/chat/`：和 Mac mini 上的本地多模态模型对话，会话、图片存在 curryPlan 机上，模型按需启动、停止。
+`site/control/` 是 CurryFlow daemon 的控制前端。它服务运行监控、队列、机器、Agent 状态、审计和运行控制。对话只是其中一个入口，状态和命令都来自同一个 daemon。
 
+```text
+Orca Agent / 浏览器 / CLI
+             ↓
+       cf daemon（SQLite、命令队列、事件流）
+             ↓
+  site/control/server.py（监控、问答上下文、运行控制）
+             ↓
+  cf run / cf ci / 机器池 flow / Agent provider
 ```
-浏览器 ──https──▶ nginx :8443（cpk 口令 cookie）
-                    ├─ /curryplan/chat/   页面   templates/curryplan/chat/index.html（planpub 发布）
-                    └─ /api/chat/         ──▶ 127.0.0.1:8767  site/chat/server.py（curry-chat.service）
-                                               会话 ~/curry-chat/conv/*.json、图片 ~/curry-chat/img/
-                                               └─ 127.0.0.1:18090 ══ ssh -R ══▶ Mac 127.0.0.1:8090  site/chat/node.py
-                                                                                  ├─ 按需起模型服务 :8081（node.json 的 server_argv：llama-server + MTP）
-                                                                                  └─ Agent 会话：每会话一个 `pi --mode rpc` ──▶ :8081
+
+启动控制面：
+
+```sh
+CF_HOME=~/.local/state/curryflow ./bin/cf daemon --host 127.0.0.1 --port 43123
+CF_DAEMON_URL=http://127.0.0.1:43123 \
+CF_HOME=~/.local/state/curryflow \
+CF_CONTROL_HOME=~/curry-control \
+python3 site/control/server.py
 ```
 
-Agent 会话（侧栏「新 Agent」）：模型经 pi 在本地模型节点上以节点运行用户读写文件、跑命令，**不经沙箱**，门禁就是 cpk 口令。
-工作目录默认 `~/agent-work/<会话号>`，「设定」里可改；pi 的会话记录在 `~/llm-web/agent/<会话号>/`，闲置 15 分钟关进程、下次 `--continue` 接上；
-同一时间只跑一个 Agent；页面点停止 → node 给 pi 发 abort。pi 的模型配置在节点 `~/.pi/agent/models.json`（上下文按实际显存/内存配置）。
+控制前端的接口包括：
 
-| 部件 | 位置 | 说明 |
-|---|---|---|
-| 页面 | `templates/curryplan/chat/index.html` | 会话列表、搜索、改名、删除、设定（system prompt）、发图、思考过程、复制、重新生成、停止生成 |
-| 后端 | `site/chat/server.py` → `~/curry-chat/server.py` | 只听 127.0.0.1；POST 要 `X-Requested-With: curryplan-chat`；`chat.env` 写 `NODE`、`NODE_KEY` |
-| 模型节点 | `site/chat/node.py` → 节点 `~/llm-web/node.py` | 每个请求要 `X-LLM-Key`（`node.key`）；模型在 `node.json` 里配（`server_argv` 是完整启动命令，`agent_env` 放 pi 的代理；改了要重启 node）；LaunchAgent `com.curryflow.llm-web` |
-| 隧道 | LaunchAgent `com.curryflow.llm-web-tunnel` | curryPlan 机上的受限隧道用户只许 `permitlisten="127.0.0.1:18090"`，禁止交互登录 |
+- `/context` 读取运行、队列、机器和 Agent 的精简状态
+- `/cf/runs`、`/cf/queue`、`/cf/machines`、`/cf/agents` 查看控制面对象
+- `/cf/events/stream` 订阅 daemon 的 SSE 事件流
+- `/cf/runs/<id>/command` 发送停止、重试和恢复命令
+- `/convs/<id>/send` 保存监控问答上下文。Agent provider 暂时关闭，Orca 启动的 Agent 可以直接使用 `/context` 和事件流
 
-- 模型推理示例：可在 `node.json` 的 `server_argv` 中配置本地 `llama-server`（例如 `-c 131072 -np 1` 控制并发槽位避免显存溢出；macOS 节点可按需通过系统 LaunchDaemon 调整 `iogpu.wired_limit_mb`）。
-- 发布页面：`bin/planpub curryplan chat <目录> "本地模型" "<一句话>" 工具`。
-- 端到端（真 Chrome、模型真跑，13 步）：`CP_URL=… CP_COOKIE=<cpk> uvx --with playwright python site/test/chat/e2e.py 图.png 截图目录`。
+旧的 pi、模型节点和本地 Agent 执行器已经移除。控制前端不直接执行 shell，所有写操作通过 daemon 的命令队列完成。

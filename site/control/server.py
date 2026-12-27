@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""CurryFlow daemon frontend for Orca-launched monitor agents.
+"""CurryFlow control frontend for Orca-launched monitor agents.
 
-This replaces the former pi/model-node chat service. The chat process is a client of
-cf daemon. It provides run monitoring and control APIs, and uses agy as the only
-Agent provider when an answer needs an Agent.
+This is a CurryFlow daemon control frontend. It provides run monitoring, control
+commands, event streaming and a daemon-state answer context for an Orca monitor Agent.
 """
 from __future__ import annotations
 
@@ -20,8 +19,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-PORT = int(os.environ.get("CF_CHAT_PORT", "8767"))
-DATA = Path(os.environ.get("CF_CHAT_HOME", str(Path.home() / "curry-chat")))
+PORT = int(os.environ.get("CF_CONTROL_PORT", "8767"))
+DATA = Path(os.environ.get("CF_CONTROL_HOME", str(Path.home() / "curry-control")))
 CONV = DATA / "conversations"
 MAX_BODY = 4 * 1024 * 1024
 
@@ -30,9 +29,9 @@ def now() -> int:
     return int(time.time())
 
 
-def read_chat_env() -> dict[str, str]:
+def read_control_env() -> dict[str, str]:
     result: dict[str, str] = {}
-    path = DATA / "chat.env"
+    path = DATA / "control.env"
     if not path.is_file():
         return result
     for line in path.read_text(errors="ignore").splitlines():
@@ -43,7 +42,7 @@ def read_chat_env() -> dict[str, str]:
 
 
 def daemon_config() -> tuple[str, str]:
-    env = read_chat_env()
+    env = read_control_env()
     url = env.get("CF_DAEMON_URL") or os.environ.get("CF_DAEMON_URL", "http://127.0.0.1:43123")
     key = env.get("CF_DAEMON_KEY") or os.environ.get("CF_DAEMON_KEY", "")
     if not key:
@@ -147,35 +146,7 @@ def list_convs() -> list[dict[str, Any]]:
     return sorted(rows, key=lambda row: -row["updated"])
 
 
-class AgyProvider:
-    def __init__(self):
-        self.binary = os.environ.get("CF_AGY_BIN", str(Path.home() / ".local/bin/agy"))
 
-    def status(self) -> dict[str, Any]:
-        return {"provider": "agy", "binary": self.binary, "available": Path(self.binary).is_file() or bool(__import__("shutil").which(self.binary))}
-
-    def ask(self, prompt: str, cwd: str, conversation_id: str | None = None) -> tuple[bool, str, dict[str, Any]]:
-        command = [self.binary, f"--print={prompt}", "--output-format", "json", "--dangerously-skip-permissions",
-                   "--print-timeout", os.environ.get("CF_AGY_TIMEOUT", "600s")]
-        if conversation_id:
-            command += ["--conversation", conversation_id]
-        try:
-            completed = subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=660)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return False, f"agy provider error: {type(exc).__name__}", {"provider": "agy", "error": str(exc)}
-        output = (completed.stdout or "").strip()
-        try:
-            payload = json.loads(output or "{}")
-        except ValueError:
-            payload = {"response": output}
-        if completed.returncode != 0 or payload.get("status") == "ERROR" or payload.get("error"):
-            error = payload.get("error") or (completed.stderr or output)[-1000:] or f"agy exit {completed.returncode}"
-            return False, str(error), {"provider": "agy", "payload": payload}
-        text = payload.get("response") or payload.get("text") or output
-        return True, str(text), {"provider": "agy", "payload": payload}
-
-
-AGY = AgyProvider()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -214,7 +185,7 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/")
         try:
             if path == "" or path == "/":
-                return self.send_json(200, {"service": "curryflow-chat", "provider": AGY.status(), "daemon": daemon_config()[0]})
+                return self.send_json(200, {"service": "curryflow-control", "provider": {"provider": "daemon-context", "available": True}, "daemon": daemon_config()[0]})
             if path == "/convs":
                 return self.send_json(200, list_convs())
             if path == "/provider":
@@ -296,7 +267,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/cf/runs/") and path.endswith("/command"):
             rid = path.split("/", 3)[3]
             action = str(body.get("action") or "")
-            request = {"action": action, "idempotency_key": body.get("idempotency_key") or f"chat-{rid}-{now()}",
+            request = {"action": action, "idempotency_key": body.get("idempotency_key") or f"control-{rid}-{now()}",
                        "expected_version": body.get("expected_version")}
             status, payload = daemon_request("POST", f"/api/v1/runs/{urllib.parse.quote(rid)}/commands", request)
             return self.send_json(status, payload)
@@ -308,30 +279,19 @@ class Handler(BaseHTTPRequestHandler):
         if not text:
             raise ValueError("message is empty")
         context = daemon_context()
-        prompt = (
-            "你是 CurryFlow 的监控与问答 Agent。当前回答基于 daemon 状态。\n"
-            "用户的运行、队列、机器和 Agent 状态如下，回答时以这些状态为准。\n"
-            + json.dumps(context, ensure_ascii=False) + "\n用户问题：" + text
-        )
         conv.setdefault("messages", []).append({"role": "user", "text": text, "at": now()})
         conv["messages"].append({"role": "context", "context": context, "at": now()})
         save_conv(conv)
-        if os.environ.get("CF_CHAT_ENABLE_AGY") == "1":
-            ok, answer, meta = AGY.ask(prompt, str(body.get("cwd") or os.getcwd()), conv.get("agy_conversation_id"))
-        else:
-            ok = True
-            answer = "我已读取 CurryFlow 当前状态。\n\n" + json.dumps(context, ensure_ascii=False, indent=2)
-            meta = {"provider": "daemon-context"}
-        if isinstance(meta.get("payload"), dict) and meta["payload"].get("conversation_id"):
-            conv["agy_conversation_id"] = meta["payload"]["conversation_id"]
-        conv["messages"].append({"role": "assistant", "text": answer, "provider": meta.get("provider", "daemon-context"), "ok": ok, "at": now()})
+        ok = True
+        answer = "我已读取 CurryFlow 当前状态。\n\n" + json.dumps(context, ensure_ascii=False, indent=2)
+        conv["messages"].append({"role": "assistant", "text": answer, "provider": "daemon-context", "ok": ok, "at": now()})
         save_conv(conv)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "close")
         self.end_headers()
-        for event in ({"type": "context", "context": context}, {"type": "text", "text": answer, "ok": ok}, {"type": "done", "provider": "agy"}):
+        for event in ({"type": "context", "context": context}, {"type": "text", "text": answer, "ok": ok}, {"type": "done", "provider": "daemon-context"}):
             self.wfile.write(("data: " + json.dumps(event, ensure_ascii=False) + "\n\n").encode())
             self.wfile.flush()
 
@@ -339,7 +299,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     CONV.mkdir(parents=True, exist_ok=True)
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    print(f"curryflow-chat listening on http://127.0.0.1:{PORT}", flush=True)
+    print(f"curryflow-control listening on http://127.0.0.1:{PORT}", flush=True)
     server.serve_forever()
 
 
