@@ -12,6 +12,7 @@ from typing import Any
 
 from .runtime import LocalRunner, RevisionResolver
 from .machines import MachineInventory
+from .reconcile import FlowReconciler
 from .flows import FlowRegistry
 from .store import Store
 
@@ -23,6 +24,8 @@ class ControlPlane:
         self.runner = LocalRunner(self.store)
         self.machines = MachineInventory()
         self.flows = FlowRegistry()
+        self.reconciler = FlowReconciler(self.store)
+        self.reconciler.start()
         key_file = self.store.root / "web.key"
         configured = os.environ.get("CF_WEB_KEY")
         if configured:
@@ -100,6 +103,7 @@ class ControlPlane:
 
     def shutdown(self) -> None:
         self._stop.set()
+        self.reconciler.stop()
         self.runner.shutdown()
         self.store.close()
 
