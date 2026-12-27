@@ -80,6 +80,16 @@ def daemon_request(method: str, path: str, body: dict[str, Any] | None = None, t
         return 503, {"error": f"daemon unavailable: {type(exc).__name__}"}
 
 
+def daemon_stream(path: str):
+    base, key = daemon_config()
+    url = base + path
+    if key:
+        separator = "&" if "?" in url else "?"
+        url += separator + urllib.parse.urlencode({"key": key})
+    request = urllib.request.Request(url, headers={"Accept": "text/event-stream"}, method="GET")
+    return urllib.request.urlopen(request, timeout=30)
+
+
 def daemon_context() -> dict[str, Any]:
     def compact_run(run: dict[str, Any]) -> dict[str, Any]:
         return {key: run.get(key) for key in ("id", "status", "kind", "flow", "task", "source_ref", "executor", "project", "error", "updated_at")}
@@ -231,6 +241,28 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/cf/events":
             status, payload = daemon_request("GET", "/api/v1/events?after=0")
             return self.send_json(status, payload)
+        if path == "/cf/events/stream":
+            try:
+                upstream = daemon_stream("/api/v1/events/stream?after=0")
+            except (OSError, urllib.error.URLError) as exc:
+                return self.send_json(503, {"error": f"daemon stream unavailable: {type(exc).__name__}"})
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                while True:
+                    chunk = upstream.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                upstream.close()
+            return
         if path.startswith("/cf/runs/"):
             rid = path.split("/", 3)[3]
             status, payload = daemon_request("GET", f"/api/v1/runs/{urllib.parse.quote(rid)}")
