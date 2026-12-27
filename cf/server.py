@@ -206,7 +206,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "runs":
             limit = min(int(query.get("limit", [100])[0]), 500)
             status = query.get("status", [None])[0]
-            self._json(200, {"runs": [self.app.detail(x) for x in self.app.store.list_runs(limit=limit, status=status)]})
+            counts = self.app.store.run_counts()
+            self._json(200, {"runs": [self.app.detail(x) for x in self.app.store.list_runs(limit=limit, status=status)],
+                             "total": sum(counts.values()), "counts": counts})
         elif path.startswith("runs/") and path.endswith("/logs"):
             rid = path.split("/", 2)[1]
             log_path = self.app.store.root / "runs" / rid / "stdout.log"

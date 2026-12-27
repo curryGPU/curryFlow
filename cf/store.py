@@ -223,6 +223,12 @@ class Store:
                 rows = self.conn.execute("SELECT * FROM runs ORDER BY updated_at DESC LIMIT ?", (limit,)).fetchall()
             return [self._row(row) for row in rows if row]
 
+    def run_counts(self) -> dict[str, int]:
+        """Return counts for every run status without the list endpoint's display limit."""
+        with self._lock:
+            rows = self.conn.execute("SELECT status, COUNT(*) AS count FROM runs GROUP BY status").fetchall()
+            return {str(row["status"]): int(row["count"]) for row in rows}
+
     def set_run_times(self, run_id: str, *, created_at: float | None = None, updated_at: float | None = None,
                       ended_at: float | None = None) -> None:
         fields = []
