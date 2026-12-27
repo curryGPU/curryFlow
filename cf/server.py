@@ -23,7 +23,19 @@ class ControlPlane:
         self.runner = LocalRunner(self.store)
         self.machines = MachineInventory()
         self.flows = FlowRegistry()
-        self.key = os.environ.get("CF_WEB_KEY") or secrets.token_urlsafe(24)
+        key_file = self.store.root / "web.key"
+        configured = os.environ.get("CF_WEB_KEY")
+        if configured:
+            self.key = configured
+        elif key_file.is_file():
+            self.key = key_file.read_text().strip()
+        else:
+            self.key = secrets.token_urlsafe(24)
+            key_file.write_text(self.key)
+            try:
+                key_file.chmod(0o600)
+            except OSError:
+                pass
         self.csrf = secrets.token_urlsafe(18)
         self._stop = threading.Event()
         self._command_thread = threading.Thread(target=self._command_loop, daemon=True)
@@ -142,6 +154,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self._authorized(query):
             self._json(401, {"error": "unauthorized"})
             return False
+        service_key = self.headers.get("X-CF-Service-Key")
+        if write and service_key == self.app.key:
+            return True
         if write and self.headers.get("X-CF-CSRF") != self.app.csrf:
             self._json(403, {"error": "csrf_required"})
             return False
