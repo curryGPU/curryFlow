@@ -282,6 +282,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class ThreadingControlServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
+    def handle_error(self, request, client_address):
+        import sys
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+            return
+        super().handle_error(request, client_address)
+
 
 def serve(host: str = "127.0.0.1", port: int = 0, *, app: ControlPlane | None = None) -> tuple[ThreadingControlServer, str]:
     app = app or ControlPlane()
