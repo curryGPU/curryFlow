@@ -45,13 +45,12 @@ run_syntax() {
     templates/pool/ci
     templates/pool/beat
     templates/pool/status
-    site/chat/server.py
+    site/control/server.py
     site/dsh/bridge.py
     site/server/gen_catalog.py
     site/server/notify
     site/server/push.py
     site/server/server.py
-    site/test/chat/e2e.py
     site/test/push/fake_service.py
     site/test/push/fake_sub.py
     site/test/push/faults.py
