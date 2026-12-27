@@ -45,7 +45,6 @@ run_syntax() {
     templates/pool/ci
     templates/pool/beat
     templates/pool/status
-    site/chat/node.py
     site/chat/server.py
     site/dsh/bridge.py
     site/server/gen_catalog.py

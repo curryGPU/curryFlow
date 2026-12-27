@@ -13,8 +13,8 @@ Flow Runtime · Agent roles · budget · resume
 flow queue / lease · Docker / native · CI adapter</pre>
 <h2>人类引用</h2>
 <p>用户选择 <code>main</code>、<code>latest-green</code>、<code>release:vX.Y.Z</code>、<code>train:current</code> 或已有运行 ID。系统自动生成不可变 revision set，完整提交号保留在内部审计记录。</p>
-<h2>Web 控制</h2>
-<ul><li>Runs 页面启动、停止、重试、恢复和查看步骤树</li><li>Queue 页面查看阻塞原因和取消排队任务</li><li>Machines 页面查看机器配置和 flow 运行快照</li><li>Agents 页面查看 Agent Flow 并中止运行</li><li>Audit 页面查看控制操作记录</li></ul>
+<h2>Web 与 Chat 控制</h2>
+<ul><li>Chat 前端读取同一个 daemon，适合 Orca Agent 监控和问答上下文</li><li>Runs 页面启动、停止、重试、恢复和查看步骤树</li><li>Queue 页面查看阻塞原因和取消排队任务</li><li>Machines 页面查看机器配置和 flow 运行快照</li><li>Agents 页面查看 Agent Flow 并中止运行</li><li>Audit 页面查看控制操作记录</li></ul>
 <h2>安全</h2>
 <p>控制命令通过 durable command queue 执行。写操作需要会话、CSRF、幂等键和版本检查。凭据和未脱敏脚本不会发送到浏览器。</p>
 <h2>当前命令</h2>

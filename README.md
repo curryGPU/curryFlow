@@ -26,7 +26,7 @@
 ./bin/cf ci run --cwd /path/to/project --project sim --executor flow
 ```
 
-Web 控制面默认只监听本机地址。所有写操作通过命令队列执行，并带 CSRF、幂等键、版本检查和审计事件。
+Web 控制面默认只监听本机地址。`site/chat/server.py` 是同一 daemon 的 Chat 前端，适合 Orca Agent 监控运行和问答。所有写操作通过命令队列执行，并带 CSRF、幂等键、版本检查和审计事件。
 
 ## 项目简介
 
