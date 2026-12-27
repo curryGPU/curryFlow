@@ -12,6 +12,7 @@ from typing import Any
 
 from .runtime import LocalRunner, RevisionResolver
 from .machines import MachineInventory
+from .flows import FlowRegistry
 from .store import Store
 
 
@@ -21,6 +22,7 @@ class ControlPlane:
         self.resolver = RevisionResolver(self.store)
         self.runner = LocalRunner(self.store)
         self.machines = MachineInventory()
+        self.flows = FlowRegistry()
         self.key = os.environ.get("CF_WEB_KEY") or secrets.token_urlsafe(24)
         self.csrf = secrets.token_urlsafe(18)
         self._stop = threading.Event()
@@ -194,6 +196,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             rid = path.split("/", 2)[1]
             run = self.app.store.get_run(rid)
             self._json(200, self.app.detail(run) if run else {"error": "not_found"})
+        elif path == "flows":
+            self._json(200, {"flows": [{"name": x.name, "description": x.description, "source": x.source} for x in self.app.flows.list()]})
         elif path == "queue":
             runs = self.app.store.list_runs(limit=500)
             self._json(200, {"queue": [self.app.detail(r) for r in runs if r["status"] in {"queued", "running", "blocked", "stalled"}]})

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .runtime import LocalRunner, RevisionResolver
 from .ci import CIAdapter
+from .flows import FlowRegistry
 from .server import ControlPlane, serve
 from .store import Store
 
@@ -50,6 +51,9 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ("stop", "retry", "resume"):
         q = sub.add_parser(name)
         q.add_argument("run_id")
+    flow_cmd = sub.add_parser("flow", help="list installed CurryFlow definitions")
+    flow_cmd_sub = flow_cmd.add_subparsers(dest="flow_sub", required=True)
+    flow_cmd_sub.add_parser("list")
     ci = sub.add_parser("ci", help="plan and run a project's ci/accept stages")
     ci_sub = ci.add_subparsers(dest="ci_sub", required=True)
     plan = ci_sub.add_parser("plan")
@@ -93,6 +97,10 @@ def main(argv: list[str] | None = None) -> int:
     store = Store()
     try:
         runner = LocalRunner(store)
+        if args.sub == "flow":
+            if args.flow_sub == "list":
+                pretty({"flows": [spec.__dict__ | {"function": None} for spec in FlowRegistry().list()]})
+                return 0
         if args.sub == "ci":
             adapter = CIAdapter(store)
             if args.ci_sub == "plan":
