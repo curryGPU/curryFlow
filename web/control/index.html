@@ -438,6 +438,7 @@ details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
           <button class="active" data-f="all">全部</button>
           <button data-f="rlcr">RLCR</button>
           <button data-f="relay">Relay</button>
+          <button data-f="research">Research</button>
           <button data-f="active">进行中</button>
         </div>
         <button class="btn primary sm" onclick="openLaunch('rlcr')">+ 发起</button>
@@ -482,6 +483,7 @@ details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
         <button class="active" data-tab="job">机器池作业</button>
         <button data-tab="rlcr">RLCR 按计划推进</button>
         <button data-tab="relay">Relay 多模型接力</button>
+        <button data-tab="research">Research 候选比较</button>
       </div>
     </div>
 
@@ -710,6 +712,21 @@ details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
         </div>
       </form>
     </div>
+    <div class="card" id="launch-research-card" style="display:none">
+      <form class="form-grid" id="form-research">
+        <div class="field full">
+          <label for="research-path">本机项目根目录</label>
+          <input id="research-path" name="cwd" required placeholder="Git 仓库的绝对路径">
+          <div class="hint">从已提交的 HEAD 创建临时副本。未提交的修改不会参与研究。</div>
+        </div>
+        <div class="field full">
+          <label for="research-config">实验配置 JSON</label>
+          <textarea name="config" id="research-config" required spellcheck="false" class="mono" rows="14" placeholder="粘贴与 cf research start 相同的配置"></textarea>
+          <div class="hint">请检查候选、验收与测量命令。这些命令在本机运行。最终优胜方案会保存为补丁。</div>
+        </div>
+        <div class="field full"><button class="btn primary" type="submit">开始比较候选</button></div>
+      </form>
+    </div>
     <datalist id="dl-projects"></datalist>
     <datalist id="dl-roles"></datalist>
   </section>
@@ -854,6 +871,9 @@ function statusLabel(s) {
   const map = {
     running: '运行中', queued: '排队中', passed: '已完成', code_failed: '执行失败',
     infra_failed: '环境异常', cancelled: '已取消', paused: '已暂停', needs_human: '待你拍板',
+    skipped: '已跳过', unverified: '未验证', SKIPPED: '已跳过', UNVERIFIED: '未验证',
+    ELIGIBLE: '达标', LIMIT: '超出约束', BASELINE: '基线', NO_GAIN: '收益不足',
+    WINNER: '优胜', KEEP_BASELINE: '保留基线', HOLDOUT_REJECTED: '留出集未达标',
     KEPT: '留下', REVERTED: '已退回', NO_CHANGES: '无改动',
     ADVANCED: '推进', STALLED: '停滞', REGRESSED: '倒退', COMPLETE: '达成', STOP: '建议停止',
     online: '在线', closed: '关闭', caution: '注意', unreachable: '失联',
@@ -902,6 +922,7 @@ function switchLaunchTab(tab) {
   $$('#launch-tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   $('#launch-job-card').style.display = tab === 'job' ? 'block' : 'none';
   $('#launch-rlcr-card').style.display = tab === 'rlcr' ? 'block' : 'none';
+  $('#launch-research-card').style.display = tab === 'research' ? 'block' : 'none';
   $('#launch-relay-card').style.display = tab === 'relay' ? 'block' : 'none';
 }
 
@@ -913,7 +934,9 @@ function agentCardHtml(r) {
   const curR = s.current_round ?? (r.rounds || []).length;
   const maxR = s.max_rounds || cfg.max_rounds || '-';
   const verdict = s.last_verdict ? pill(s.last_verdict) : '';
-  const meta = isRlcr
+  const meta = r.kind === 'research'
+    ? `${cfg.candidates?.length || 0} 个候选 · ${cfg.metric} · ${s.winner || statusLabel(s.decision || s.phase)}`
+    : isRlcr
     ? `Builder ${cfg.builder || '-'} · Reviewer ${cfg.reviewer || '-'}` + (s.ac_total ? ` · AC ${s.ac_done ?? 0}/${s.ac_total}` : '')
     : `轮换 ${(cfg.agents || []).join(' → ')} · 留下 ${s.kept_count || 0} / 退回 ${s.reverted_count || 0}`;
   return `<div class="card clickable" onclick="openDetail('${esc(r.id)}')">
@@ -1374,13 +1397,14 @@ function renderDetail(r, opt = {}) {
   const prevDiagOpen = preserve ? $$('#detail-root details.diag').map((d) => d.open) : [];
   const prevSteer = preserve ? ($('#steer-input')?.value || '') : '';
 
-  const isAgent = r.kind === 'rlcr' || r.kind === 'relay';
+  const research = r.kind === 'research';
+  const isAgent = research || r.kind === 'rlcr' || r.kind === 'relay';
   const s = r.summary || {};
   const cfg = r.config || {};
   const actions = [];
   if (isAgent) {
-    if (r.status === 'running') actions.push(`<button class="btn sm" onclick="runCmd('${esc(r.id)}','pause')">暂停</button>`);
-    if (['paused', 'needs_human', 'cancelled', 'infra_failed'].includes(r.status)) actions.push(`<button class="btn primary sm" onclick="runCmd('${esc(r.id)}','resume')">继续下一轮</button>`);
+    if (!research && r.status === 'running') actions.push(`<button class="btn sm" onclick="runCmd('${esc(r.id)}','pause')">暂停</button>`);
+    if (!research && ['paused', 'needs_human', 'cancelled', 'infra_failed'].includes(r.status)) actions.push(`<button class="btn primary sm" onclick="runCmd('${esc(r.id)}','resume')">继续下一轮</button>`);
     if (['running', 'queued', 'paused', 'needs_human'].includes(r.status)) actions.push(`<button class="btn danger sm" onclick="runCmd('${esc(r.id)}','stop')">中止</button>`);
   } else {
     if (['running', 'queued'].includes(r.status)) actions.push(`<button class="btn danger sm" onclick="runCmd('${esc(r.id)}','stop')">取消作业</button>`);
@@ -1388,7 +1412,24 @@ function renderDetail(r, opt = {}) {
   }
 
   let bodyHtml = '';
-  if (isAgent) {
+  if (research) {
+    const rows = (r.trials || []).map(t => {
+      const values = Object.entries(t.metrics?.median || {}).map(([k,v]) => esc(k) + ' ' + esc(v)).join('<br>');
+      const files = (r.files || []).filter(f => f.startsWith(t.artifacts.directory + '/') && /^[a-zA-Z0-9._/-]+$/.test(f));
+      const links = files.map(f => `<button class="btn sm" onclick="viewArtifact('${esc(r.id)}','${esc(f)}','实验记录')">${esc(f.split('/').pop())}</button>`).join(' ');
+      return `<tr><td>#${esc(t.round_no)} · ${t.split === 'dev' ? '开发集' : '留出集'}</td>
+        <td><strong>${esc(t.name)}</strong><br>${esc(t.hypothesis)}</td>
+        <td class="mono">${values || '—'}</td>
+        <td>${t.metrics?.gain_pct == null ? '—' : esc(t.metrics.gain_pct.toFixed(2))+'%'}</td>
+        <td>${pill(t.verdict)} ${esc(t.reason)}</td><td>${links}</td></tr>`;
+    }).join('');
+    bodyHtml = `<div class="card"><div class="row-between"><strong>${esc(cfg.metric)} · ${esc(s.winner || s.finalist || s.phase)}</strong>${pill(s.decision || r.status)}</div>
+      <div class="body-text">${esc(r.spec)} · 基线 ${esc(r.source_ref.slice(0,12))}</div>
+      ${r.error ? `<p>${esc(r.error)}</p>` : ''}
+      ${s.patch ? `<p class="mono" style="overflow-wrap:anywhere">${esc(s.patch)}</p>` : ''}
+      <div class="table-wrap"><table class="tbl"><thead><tr><th>轮次</th><th>假设</th><th>中位数</th><th>改善</th><th>判定</th><th>记录</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="6">等待测量结果</td></tr>'}</tbody></table></div></div>`;
+  } else if (isAgent) {
     const rounds = r.rounds || [];
     const needsBanner = r.status === 'needs_human'
       ? `<div class="banner"><div><div class="banner-title">已暂停等待你的决策</div><div class="banner-desc">${esc(s.needs_human_reason || '请审查下方轮次结果后输入补充指令或修改任务定义再继续。')}</div></div></div>`
@@ -1597,7 +1638,7 @@ function renderDetail(r, opt = {}) {
     <div class="row-between" style="margin-bottom:12px">
       <div class="row-gap">
         <button class="btn sm" onclick="showView(state.prevView)">← 返回</button>
-        ${pill(r.kind, r.kind === 'rlcr' ? 'RLCR' : (r.kind === 'relay' ? 'Relay' : '作业'))}
+        ${pill(r.kind, research ? 'Research' : r.kind === 'rlcr' ? 'RLCR' : (r.kind === 'relay' ? 'Relay' : '作业'))}
         <strong style="font-size:16px">${esc(headTitle)}</strong>
         ${pill(r.status)}
       </div>
@@ -2018,6 +2059,20 @@ $('#form-rlcr').onsubmit = async (e) => {
       }),
     });
     toast('已启动 RLCR：' + r.id);
+    await refreshAll();
+    openDetail(r.id);
+  } catch (err) { toast('启动失败：' + err.message); }
+};
+
+$('#form-research').onsubmit = async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  try {
+    const config = JSON.parse(f.get('config'));
+    const r = await api('runs', {
+      method: 'POST',
+      body: JSON.stringify({ ...config, kind: 'research', cwd: f.get('cwd'), start: true }),
+    });
     await refreshAll();
     openDetail(r.id);
   } catch (err) { toast('启动失败：' + err.message); }

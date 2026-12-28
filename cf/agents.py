@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .machines import detect_local_machine, is_local_host, remote_cd_expr, ssh_base
+from .research import Research, configuration, git
 from .store import Store, now
 
 
@@ -915,7 +916,7 @@ def run_agent_role(
 
     def _watch_limits() -> None:
         nonlocal timed_out, cancelled
-        deadline = started + max(10, int(timeout_sec))
+        deadline = started + max(1, int(timeout_sec))
         while proc.poll() is None:
             if stop_event.is_set():
                 cancelled = True
@@ -985,8 +986,8 @@ class AgentFlowRunner:
 
     def create_agent_run(self, payload: dict[str, Any]) -> dict[str, Any]:
         mode = str(payload.get("kind") or payload.get("flow") or "").strip().lower()
-        if mode not in {"rlcr", "relay"}:
-            raise ValueError("kind/flow must be rlcr or relay")
+        if mode not in {"rlcr", "relay", "research"}:
+            raise ValueError("kind/flow must be rlcr, relay or research")
         host = str(payload.get("host") or payload.get("agent_host") or "").strip()
         remote = bool(host and not is_local_host(host))
         raw_cwd = str(payload.get("cwd") or ("." if not remote else "")).strip()
@@ -1002,7 +1003,14 @@ class AgentFlowRunner:
         accept_threads = int(payload["accept_threads"]) if payload.get("accept_threads") not in (None, "") else None
         accept_mem = str(payload.get("accept_mem") or "").strip()
 
-        if mode == "relay":
+        if mode == "research":
+            if remote or external_only or not str(payload.get("spec") or "").strip():
+                raise ValueError("research requires a specification and the local built-in executor")
+            config = configuration(payload)
+            branch = git(cwd, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+            summary = {"name": name, "phase": "queued", "base_sha": branch, "current_round": 0,
+                       "max_rounds": config["max_rounds"], "headline": "准备比较候选方案"}
+        elif mode == "relay":
             raw_agents = payload.get("agents") or ["codex", "orca:antigravity:gemini-4-neon@high"]
             if isinstance(raw_agents, str):
                 agents = [x.strip() for x in raw_agents.split(",") if x.strip()]
@@ -1092,7 +1100,7 @@ class AgentFlowRunner:
             revision_set_id=None,
             cwd=cwd,
             command=[f"cf {mode}", name],
-            budget={"max_rounds": config["max_rounds"], "turn_minutes": config["turn_minutes"]},
+            budget={k: config[k] for k in ("max_rounds", "turn_minutes", "workers", "timeout_sec") if k in config},
             config=config,
             summary=summary,
             status="running" if external_only else "queued",
@@ -1115,17 +1123,43 @@ class AgentFlowRunner:
             existing = self._threads.get(run_id)
             if existing and existing.is_alive():
                 return run
+            if run["kind"] == "research" and run["status"] != "queued":
+                raise ValueError("start a new research run for a fresh evaluation")
             stop_event = threading.Event()
             self._stop_events[run_id] = stop_event
             self._pause_flags.discard(run_id)
-            target = self._run_relay if run["kind"] == "relay" else self._run_rlcr
+            target = {"research": self._run_research, "relay": self._run_relay, "rlcr": self._run_rlcr}[run["kind"]]
             thread = threading.Thread(target=target, args=(run_id, stop_event), name=f"cf-{run['kind']}-{run_id}", daemon=True)
             self._threads[run_id] = thread
         self.store.update_run(run_id, status="running", clear_error=True, merge_summary={"phase": "starting", "needs_human_reason": None})
         thread.start()
         return self.store.get_run(run_id) or {}
 
+    def _run_research(self, run_id: str, stop_event: threading.Event) -> None:
+        try:
+            run = self.store.get_run(run_id)
+            Research(self.store, run, self.workspace(run_id), stop_event, run_agent_role).execute()
+        except Exception as exc:
+            if not stop_event.is_set() and self.store.get_run(run_id):
+                self.store.update_run(run_id, status="infra_failed", error=str(exc),
+                                      merge_summary={"phase": "error", "headline": str(exc)})
+        finally:
+            if stop_event.is_set() and self.store.get_run(run_id):
+                self.store.update_run(run_id, status="cancelled", merge_summary={"phase": "cancelled"})
+            with self._lock:
+                self._threads.pop(run_id, None)
+                self._stop_events.pop(run_id, None)
+
+    def wait(self, run_id: str) -> dict[str, Any]:
+        with self._lock:
+            thread = self._threads.get(run_id)
+        if thread:
+            thread.join()
+        return self.store.get_run(run_id) or {}
+
     def pause(self, run_id: str) -> dict[str, Any]:
+        if (self.store.get_run(run_id) or {}).get("kind") == "research":
+            raise ValueError("research supports cancellation only")
         with self._lock:
             self._pause_flags.add(run_id)
             ev = self._stop_events.get(run_id)
@@ -1176,6 +1210,8 @@ class AgentFlowRunner:
         run = self.store.get_run(run_id)
         if not run:
             raise KeyError(run_id)
+        if run["kind"] == "research":
+            raise ValueError("only the evaluator records research rounds")
         ws = self.workspace(run_id)
         round_no = int(payload["round_no"])
         rdir = ws.round_dir(round_no)
@@ -1229,13 +1265,13 @@ class AgentFlowRunner:
         self.store.update_run(run_id, status=new_status, merge_summary=merge_summary)
         return row
 
-    def _run_acceptance(self, run: dict[str, Any], out_file: Path, ws: RunWorkspace) -> tuple[bool, str]:
+    def _run_acceptance(self, run: dict[str, Any], out_file: Path, ws: RunWorkspace) -> tuple[bool | None, str]:
         cfg = run.get("config") or {}
         cmd = str(cfg.get("accept_cmd") or "").strip()
         if not cmd:
-            text = "未配置自动验收命令（默认通过）。\n"
+            text = "未配置自动验收命令，结果未验证。\n"
             out_file.write_text(text, encoding="utf-8")
-            return True, text
+            return None, text
         executor = cfg.get("accept_executor") or "local"
         host = str(cfg.get("host") or "").strip()
         remote = bool(host and not is_local_host(host))
@@ -1271,13 +1307,14 @@ class AgentFlowRunner:
         try:
             p = subprocess.run(argv, cwd=run_cwd, capture_output=True, text=True, timeout=3600)
             output = (p.stdout or "") + (("\n" + p.stderr) if p.stderr else "")
-            ok = p.returncode == 0
+            ok = None if p.returncode == 77 else p.returncode == 0
         except (OSError, subprocess.SubprocessError) as exc:
             output = f"acceptance error: {exc}\n"
             ok = False
-        header = f"command: {cmd}\ntarget: {executor} ({target_note})\nstatus: {'PASS' if ok else 'FAIL'}\n\n"
+        verdict = "SKIP" if ok is None else ("PASS" if ok else "FAIL")
+        header = f"command: {cmd}\ntarget: {executor} ({target_note})\nstatus: {verdict}\n\n"
         out_file.write_text(header + output, encoding="utf-8")
-        ws.append_log(f"[accept] {'PASS' if ok else 'FAIL'}")
+        ws.append_log(f"[accept] {verdict}")
         return ok, output
 
     def _ensure_branch(self, cwd: str, branch: str, ws: RunWorkspace, *, host: str | None = None) -> str | None:
@@ -1395,6 +1432,14 @@ class AgentFlowRunner:
                     self.store.update_run(run_id, merge_summary={"phase": "accepting", "headline": f"第 {round_no} 轮 · 正在验收"})
                     ok, _acc_out = self._run_acceptance(run, rdir / "accept.md", ws)
                     artifacts["accept"] = f"rounds/round-{round_no:02d}/accept.md"
+                    if ok is None:
+                        verdict = "SKIPPED" if cfg.get("accept_cmd") else "UNVERIFIED"
+                        self.store.upsert_round(run_id, round_no, role="relay", agent=agent, status="unverified",
+                                                verdict=verdict, artifacts=artifacts, ended_at=now())
+                        self.store.update_run(run_id, status="unverified",
+                                              merge_summary={"phase": "unverified", "last_verdict": verdict,
+                                                             "headline": "未完成验收，保留改动供检查"})
+                        return
                     if ok:
                         kept += 1
                         stalled = 0
@@ -1568,6 +1613,15 @@ class AgentFlowRunner:
                 if stop_event.is_set():
                     break
 
+                if accept_ok is None:
+                    verdict = "SKIPPED" if cfg.get("accept_cmd") else "UNVERIFIED"
+                    self.store.upsert_round(run_id, round_no, role="builder", agent=builder, status="unverified",
+                                            verdict=verdict, artifacts=artifacts, ended_at=now())
+                    self.store.update_run(run_id, status="unverified",
+                                          merge_summary={"phase": "unverified", "last_verdict": verdict,
+                                                         "headline": "未完成验收，保留改动供检查"})
+                    return
+
                 # Fresh read-only reviewer
                 self.store.upsert_round(run_id, round_no, role="review", agent=reviewer, status="reviewing", artifacts=artifacts)
                 self.store.update_run(run_id, merge_summary={"phase": "reviewing", "active_agent": reviewer, "headline": f"第 {round_no} 轮 · 新评审 ({reviewer}) 审查中"})
@@ -1675,3 +1729,6 @@ class AgentFlowRunner:
         with self._lock:
             for ev in self._stop_events.values():
                 ev.set()
+            pending = list(self._threads.values())
+        for thread in pending:
+            thread.join(timeout=5)

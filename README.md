@@ -113,6 +113,15 @@ CF_CONTROL_PORT=8767 \
 python3 site/control/server.py
 ```
 
+### Research 候选比较
+
+用 [Research](RESEARCH.md) 从相同 Git 提交并行生成候选，串行比较实测指标。最后用独立输入验证入围者，保留每轮假设、淘汰原因和可应用补丁。先按项目调整[配置模板](templates/research.json)，再从网页发起或使用 CLI。
+
+```sh
+./bin/cf research start --cwd /path/to/project --config /path/to/research.json
+./bin/cf inspect <RUN-ID>
+```
+
 ### 3. 初始化私有机器池仓库（`machines`）
 
 敏感的机器主机名、SSH 别名、授权核池与项目路径**不进入公开仓库**，存放在你自己的私有 `machines` 仓库（例如 `~/curryflow/machines`）中：

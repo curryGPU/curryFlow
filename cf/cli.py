@@ -10,6 +10,7 @@ import urllib.parse
 import urllib.request
 import webbrowser
 from pathlib import Path
+from subprocess import SubprocessError
 from typing import Any
 
 from .agents import AgentFlowRunner
@@ -99,6 +100,11 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--task")
     run.add_argument("--detach", action="store_true")
     run.add_argument("command", nargs=argparse.REMAINDER)
+
+    research = sub.add_parser("research", help="compare isolated candidates with a frozen baseline")
+    start = research.add_subparsers(dest="action", required=True).add_parser("start")
+    start.add_argument("--cwd", default=".")
+    start.add_argument("--config", required=True, type=Path, help="research JSON with hypotheses and benchmark commands")
 
     for mode in ("rlcr", "relay"):
         ap = sub.add_parser(mode, help=f"manage out-of-tree {mode} runs")
@@ -232,6 +238,23 @@ def main(argv: list[str] | None = None) -> int:
             remote = _daemon_call("POST", "system/reset", {})
             pretty(remote if remote is not None else store.reset_history())
             return 0
+        if args.sub == "research":
+            try:
+                cfg = json.loads(args.config.read_text(encoding="utf-8"))
+                if not isinstance(cfg, dict):
+                    raise ValueError("expected a JSON object")
+                run = agents.create_agent_run({**cfg, "kind": "research", "cwd": args.cwd, "start": True})
+                try:
+                    result = agents.wait(run["id"])
+                except KeyboardInterrupt:
+                    agents.stop(run["id"])
+                    agents.wait(run["id"])
+                    return 130
+            except (OSError, ValueError, RuntimeError, SubprocessError) as exc:
+                print(f"cf research: {exc}", file=sys.stderr)
+                return 2
+            pretty(result)
+            return {"passed": 0, "skipped": 77}.get(result["status"], 1)
         if args.sub in {"rlcr", "relay"}:
             if args.agent_sub == "start":
                 host = str(args.host or "").strip()
@@ -416,7 +439,9 @@ def main(argv: list[str] | None = None) -> int:
             pretty(remote if remote is not None else {"runs": store.list_runs(args.limit, args.status, args.kind)})
             return 0
         if args.sub == "inspect":
-            remote = _daemon_call("GET", f"runs/{urllib.parse.quote(args.run_id)}")
+            local = store.get_run(args.run_id)
+            remote = None if local and local.get("kind") == "research" else _daemon_call(
+                "GET", f"runs/{urllib.parse.quote(args.run_id)}")
             if remote is not None:
                 pretty(remote)
                 return 0
@@ -426,6 +451,8 @@ def main(argv: list[str] | None = None) -> int:
             run["attempts"] = store.list_attempts(args.run_id)
             run["steps"] = store.list_steps(args.run_id)
             run["rounds"] = store.list_rounds(args.run_id)
+            if run["kind"] == "research":
+                run["trials"] = store.list_trials(args.run_id)
             pretty(run)
             return 0
         if args.sub == "events":
@@ -441,6 +468,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.sub in {"retry", "resume"}:
             run = store.get_run(args.run_id)
+            if run and run.get("kind") == "research":
+                print("Use cf research start to create an independent evaluation.", file=sys.stderr)
+                return 2
             pretty(agents.resume(args.run_id) if run and run.get("kind") in {"rlcr", "relay"} else runner.retry(args.run_id))
             return 0
         return 2

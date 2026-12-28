@@ -60,7 +60,7 @@ class ControlPlane:
                 if expected is not None and run_id:
                     if not run or run["version"] != expected:
                         raise ValueError(f"version conflict for {run_id}")
-                is_agent = bool(run and run.get("kind") in {"rlcr", "relay"})
+                is_agent = bool(run and run.get("kind") in {"rlcr", "relay", "research"})
                 if action == "stop" and run_id:
                     result = self.agents.stop(run_id) if is_agent else self.runner.stop(run_id)
                 elif action == "pause" and run_id and is_agent:
@@ -86,7 +86,7 @@ class ControlPlane:
 
     def create_run(self, payload: dict[str, Any]) -> dict[str, Any]:
         kind = str(payload.get("kind") or payload.get("flow") or "manual").strip().lower()
-        if kind in {"rlcr", "relay"}:
+        if kind in {"rlcr", "relay", "research"}:
             run = self.agents.create_agent_run(payload)
             return self.detail(run, include_files=True)
 
@@ -189,9 +189,11 @@ class ControlPlane:
                                 break
                     break
             out["summary"] = summ
-        if out.get("kind") in {"rlcr", "relay"}:
+        if out.get("kind") in {"rlcr", "relay", "research"}:
             out["rounds"] = self.store.list_rounds(out["id"])
             if include_files:
+                if out["kind"] == "research":
+                    out["trials"] = self.store.list_trials(out["id"])
                 ws = self.agents.workspace(out["id"])
                 out["spec"] = ws.read_spec()
                 out["spec_orig"] = ws.read_spec_orig()
@@ -207,8 +209,8 @@ class ControlPlane:
     def overview(self) -> dict[str, Any]:
         runs = [self.detail(r) for r in self.store.list_runs(limit=100)]
         counts = self.store.run_counts()
-        agent_runs = [r for r in runs if r.get("kind") in {"rlcr", "relay"}]
-        job_runs = [r for r in runs if r.get("kind") not in {"rlcr", "relay"}]
+        agent_runs = [r for r in runs if r.get("kind") in {"rlcr", "relay", "research"}]
+        job_runs = [r for r in runs if r.get("kind") not in {"rlcr", "relay", "research"}]
         needs_human = [r for r in agent_runs if r.get("status") == "needs_human"]
         active_agents = [r for r in agent_runs if r.get("status") in {"running", "queued", "paused", "needs_human"}]
         active_jobs = [r for r in job_runs if r.get("status") in {"running", "queued"}]
@@ -393,7 +395,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(200, {**summary, "configured": self.app.machines.list()})
         elif path == "agents":
             runs = self.app.store.list_runs(limit=500)
-            self._json(200, {"agents": [self.app.detail(r) for r in runs if r.get("kind") in {"agent-flow", "agent", "rlcr", "relay"}]})
+            self._json(200, {"agents": [self.app.detail(r) for r in runs if r.get("kind") in {"agent-flow", "agent", "rlcr", "relay", "research"}]})
         elif path == "audit":
             self._json(200, {"audit": self.app.store.list_audit()})
         elif path == "artifacts":

@@ -102,6 +102,15 @@ CF_HOME=~/.local/state/curryflow ./bin/cf daemon --host 127.0.0.1 --port 43123
 ./bin/cf reset
 ```
 
+### Research
+
+Compare parallel proposals from the same Git commit. Measurements run serially. The selected patch must also beat the original baseline on held-out inputs. Adapt the [configuration template](templates/research.json) to your own project and run it from the web console or CLI. Inspect `summary.decision` for `WINNER` before using a patch. See the [research guide in Chinese](RESEARCH.md).
+
+```sh
+./bin/cf research start --cwd /path/to/project --config /path/to/research.json
+./bin/cf inspect <RUN-ID>
+```
+
 ### 3. Initialize Your Private Machine Pool (`machines`)
 
 Keep hostnames, SSH aliases, authorized pools, and project paths **out of this public repo** inside your private `machines` repository (e.g., `~/curryflow/machines`):

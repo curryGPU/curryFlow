@@ -163,6 +163,20 @@ class Store:
                     ended_at REAL,
                     UNIQUE(run_id, round_no)
                 );
+                CREATE TABLE IF NOT EXISTS research_trials (
+                    id INTEGER PRIMARY KEY,
+                    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                    round_no INTEGER NOT NULL,
+                    split TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    hypothesis TEXT NOT NULL,
+                    verdict TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    metrics_json TEXT NOT NULL,
+                    artifacts_json TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    UNIQUE(run_id, round_no, split, name)
+                );
                 CREATE TABLE IF NOT EXISTS commands (
                     id TEXT PRIMARY KEY,
                     idempotency_key TEXT NOT NULL UNIQUE,
@@ -311,7 +325,7 @@ class Store:
         project: str | None = None,
         run_id: str | None = None,
     ) -> str:
-        prefix = {"rlcr": "RLCR", "relay": "RELAY", "flow-job": "JOB"}.get(kind, "RUN")
+        prefix = {"rlcr": "RLCR", "relay": "RELAY", "research": "RES", "flow-job": "JOB"}.get(kind, "RUN")
         rid = run_id or (prefix + "-" + time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(3))
         ts = now()
         with self._lock, self.conn:
@@ -609,6 +623,24 @@ class Store:
     def list_rounds(self, run_id: str) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.conn.execute("SELECT * FROM rounds WHERE run_id=? ORDER BY round_no ASC", (run_id,)).fetchall()
+            return [self._row(row) for row in rows if row]
+
+    def save_trial(self, run_id: str, round_no: int, split: str, *, name: str, hypothesis: str,
+                   verdict: str, reason: str, metrics: dict[str, Any], artifacts: dict[str, Any]) -> None:
+        with self._lock, self.conn:
+            self.conn.execute(
+                "INSERT INTO research_trials(run_id,round_no,split,name,hypothesis,verdict,reason,"
+                "metrics_json,artifacts_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (run_id, round_no, split, name, hypothesis, verdict, reason, json_text(metrics),
+                 json_text(artifacts), now()),
+            )
+        self.append_event("research_trial", run_id=run_id,
+                          data={"round_no": round_no, "split": split, "name": name, "verdict": verdict})
+
+    def list_trials(self, run_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM research_trials WHERE run_id=? ORDER BY id", (run_id,)).fetchall()
             return [self._row(row) for row in rows if row]
 
     def submit_command(

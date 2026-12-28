@@ -52,6 +52,7 @@ run_syntax() {
     cf/flows.py
     cf/machines.py
     cf/reconcile.py
+    cf/research.py
     cf/runtime.py
     cf/server.py
     cf/store.py

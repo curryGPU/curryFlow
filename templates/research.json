@@ -1,0 +1,20 @@
+{
+  "name": "kernel-selection",
+  "spec": "保持结果逐项一致，降低平均周期。先说明瓶颈和能推翻假设的输入，再修改实现。",
+  "metric": "cycles",
+  "direction": "min",
+  "min_gain_pct": 2,
+  "limits": {"p95": 5, "peak_bytes": 0},
+  "allowed_paths": ["src"],
+  "workers": 2,
+  "repeats": 3,
+  "timeout_sec": 1200,
+  "max_rounds": 2,
+  "accept_cmd": "./ci/accept --stage func",
+  "measure_cmd": "./tools/benchmark --split dev",
+  "holdout_cmd": "./tools/benchmark --split holdout",
+  "candidates": [
+    {"name": "layout", "agent": "codex", "hypothesis": "调整数据布局可以减少重复读取，预计大输入受益"},
+    {"name": "batch", "agent": "codex", "hypothesis": "合并独立的小任务可以减少启动次数，需要检查轻载尾延迟"}
+  ]
+}
