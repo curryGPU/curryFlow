@@ -11,7 +11,7 @@ from typing import Any
 
 from .agents import AgentFlowRunner, discover_harnesses, templates_payload
 from .flows import FlowRegistry
-from .machines import MachineInventory
+from .machines import MachineInventory, is_local_host
 from .reconcile import FlowReconciler
 from .runtime import LocalRunner, RevisionResolver
 from .store import Store
@@ -90,9 +90,12 @@ class ControlPlane:
             run = self.agents.create_agent_run(payload)
             return self.detail(run, include_files=True)
 
-        cwd = str(Path(payload.get("cwd") or os.getcwd()).expanduser().resolve())
+        source_host = str(payload.get("source_host") or payload.get("host") or "").strip()
+        remote_src = bool(source_host and not is_local_host(source_host))
+        raw_cwd = str(payload.get("cwd") or ("." if not remote_src else "")).strip()
+        cwd = raw_cwd if remote_src else str(Path(raw_cwd or os.getcwd()).expanduser().resolve())
         source_ref = str(payload.get("source_ref") or "here")
-        revision_id, resolved = self.resolver.resolve(source_ref, cwd)
+        revision_id, resolved = self.resolver.resolve(source_ref, cwd, source_host=source_host or None)
         command = payload.get("command")
         if isinstance(command, str):
             command = command.strip()
@@ -106,6 +109,7 @@ class ControlPlane:
         if not isinstance(command, list) or not command:
             raise ValueError("command must be a non-empty list or string")
         cfg = {
+            "source_host": source_host,
             "machine": payload.get("machine") or "",
             "slot": payload.get("slot") or "",
             "threads": payload.get("threads"),
@@ -122,7 +126,14 @@ class ControlPlane:
             command=[str(x) for x in command],
             budget=payload.get("budget") or {},
             config=cfg,
-            summary={"headline": clean_headline, "machine": cfg["machine"] or None, "slot": cfg["slot"] or None},
+            summary={
+                "headline": clean_headline,
+                "source_host": source_host or None,
+                "machine": cfg["machine"] or None,
+                "slot": cfg["slot"] or None,
+                "branch": resolved.get("branch") or None,
+                "commit": (str(resolved.get("head") or "")[:9] or None),
+            },
             parent_run_id=payload.get("parent_run_id"),
             status="queued",
             executor=str(payload.get("executor") or "local"),

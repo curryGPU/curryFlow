@@ -489,18 +489,26 @@ details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
       <form class="form-grid" id="form-job">
         <div class="field">
           <label>项目名</label>
-          <input name="project" list="dl-projects" placeholder="例如 curryFlow / sim / toolkit" required>
+          <input name="project" id="job-project" list="dl-projects" placeholder="例如 curryFlow / sim / toolkit" required>
         </div>
         <div class="field">
           <label>执行位置</label>
           <select name="executor" id="job-exec">
-            <option value="flow">机器池（flow run）</option>
-            <option value="local">本机（local）</option>
+            <option value="flow">机器池（flow run，可跨机派发）</option>
+            <option value="local">在代码来源机直接执行</option>
           </select>
         </div>
         <div class="field">
-          <label>目标机器（留空自动排队）</label>
-          <select name="machine" id="job-machine"><option value="">自动调度（任意空闲）</option></select>
+          <label>代码来源机器（仓库所在主机）</label>
+          <select name="source_host" id="job-source-host"></select>
+        </div>
+        <div class="field">
+          <label id="job-cwd-label">代码仓库路径</label>
+          <input name="cwd" id="job-cwd" value="." placeholder="选项目后自动带出对应机器路径">
+        </div>
+        <div class="field">
+          <label>任务执行机器（可与代码机不同）</label>
+          <select name="machine" id="job-machine"><option value="">自动调度（任意空闲算力机）</option></select>
         </div>
         <div class="field">
           <label>槽位（可选）</label>
@@ -515,11 +523,7 @@ details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
           <input name="mem" placeholder="例如 8GiB">
         </div>
         <div class="field">
-          <label>工作目录</label>
-          <input name="cwd" value="." placeholder="本机仓库路径">
-        </div>
-        <div class="field">
-          <label>代码来源</label>
+          <label>代码来源引用</label>
           <input name="source_ref" value="here" placeholder="here / main / commit">
         </div>
         <div class="field full">
@@ -528,10 +532,17 @@ details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
           <div class="hint">与你在终端里手敲的 flow run -- 后的命令完全一致，无多余脚本包裹。</div>
         </div>
         <div class="field full">
+          <div class="row-between" style="margin-bottom:6px">
+            <label style="margin:0">等效命令行（终端可直接运行）</label>
+            <button type="button" class="btn sm" onclick="copyText($('#cli-preview-job').textContent)">复制命令</button>
+          </div>
+          <div class="cmd-chip wrap"><code id="cli-preview-job"></code></div>
+        </div>
+        <div class="field full">
           <div class="row-gap">
             <button type="submit" class="btn primary">立即发起作业</button>
-            <button type="button" class="btn sm" onclick="document.querySelector('#form-job [name=command]').value='ci/accept --stage syntax'">预设：syntax</button>
-            <button type="button" class="btn sm" onclick="document.querySelector('#form-job [name=command]').value='ci/accept'">预设：全部验收</button>
+            <button type="button" class="btn sm" onclick="document.querySelector('#form-job [name=command]').value='ci/accept --stage syntax';updateCliPreviews()">预设：syntax</button>
+            <button type="button" class="btn sm" onclick="document.querySelector('#form-job [name=command]').value='ci/accept';updateCliPreviews()">预设：全部验收</button>
           </div>
         </div>
       </form>
@@ -545,11 +556,15 @@ details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
         </div>
         <div class="field">
           <label>项目名</label>
-          <input name="project" list="dl-projects" placeholder="例如 curryFlow">
+          <input name="project" id="rlcr-project" list="dl-projects" placeholder="例如 curryFlow / toolkit">
         </div>
         <div class="field">
-          <label>仓库路径（本机）</label>
-          <input name="cwd" value="." required>
+          <label>Agent 运行机器（写代码与 Git 所在主机）</label>
+          <select name="host" id="rlcr-host"></select>
+        </div>
+        <div class="field">
+          <label id="rlcr-cwd-label">仓库路径</label>
+          <input name="cwd" id="rlcr-cwd" value="." required placeholder="选机器与项目后自动带出，也可手改 worktree">
         </div>
         <div class="field">
           <label>工作分支（自动创建/切换）</label>
@@ -558,7 +573,7 @@ details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
         <div class="field">
           <label>Builder 角色（Orca / Codex）</label>
           <input name="builder" id="rlcr-builder-input" list="dl-roles" value="orca:antigravity:gemini-4-neon@high" placeholder="orca:antigravity:gemini-4-neon@high / codex">
-          <div class="hint">填写 agy / antigravity / orca:* 会自动通过本机 Orca 拉起（共用 Orca 账号，侧栏实时可见）；codex 直接跑本地 CLI。</div>
+          <div class="hint">agy / antigravity / orca:* 自动通过 Orca 在所选 Agent 机器拉起；codex 在该机器运行 CLI。</div>
         </div>
         <div class="field">
           <label>Reviewer 角色（每轮全新只读）</label>
@@ -570,11 +585,26 @@ details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
           <input name="accept_cmd" placeholder="例如 ./ci/accept 或 pytest">
         </div>
         <div class="field">
-          <label>验收执行器</label>
-          <select name="accept_executor">
-            <option value="local">本机执行</option>
-            <option value="flow">机器池 flow run</option>
+          <label>验收 / 任务执行方式（可与 Agent 机器分离）</label>
+          <select name="accept_executor" id="rlcr-accept-exec">
+            <option value="flow">机器池 flow run（可独立指定算力机）</option>
+            <option value="local">就在 Agent 所在机器直接执行</option>
           </select>
+        </div>
+        <div class="field" data-flow-only="rlcr">
+          <label>验收 / 任务目标机器（可与 Agent 机不同）</label>
+          <select name="accept_machine" id="rlcr-accept-machine"><option value="">自动调度（任意空闲算力机）</option></select>
+        </div>
+        <div class="field" data-flow-only="rlcr">
+          <label>验收槽位（可选）</label>
+          <input name="accept_slot" placeholder="留空自动选槽，例如 s0">
+        </div>
+        <div class="field" data-flow-only="rlcr">
+          <label>验收线程 / 内存（可选）</label>
+          <div class="row-gap">
+            <input name="accept_threads" type="number" min="1" placeholder="线程数" style="flex:1">
+            <input name="accept_mem" placeholder="内存如 16GiB" style="flex:1">
+          </div>
         </div>
         <div class="field">
           <label>最多轮数</label>
@@ -590,6 +620,13 @@ details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
           <div class="hint">运行期由控制面存放在 ~/.local/state/curryflow/runs/&lt;run-id&gt;/spec.md，每轮内联注入 Prompt，并开启提交前防污染闸门。</div>
         </div>
         <div class="field full">
+          <div class="row-between" style="margin-bottom:6px">
+            <label style="margin:0">等效命令行（终端可直接运行）</label>
+            <button type="button" class="btn sm" onclick="copyText($('#cli-preview-rlcr').textContent)">复制命令</button>
+          </div>
+          <div class="cmd-chip wrap"><code id="cli-preview-rlcr"></code></div>
+        </div>
+        <div class="field full">
           <button type="submit" class="btn primary">启动 RLCR 编排</button>
         </div>
       </form>
@@ -603,11 +640,15 @@ details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
         </div>
         <div class="field">
           <label>项目名</label>
-          <input name="project" list="dl-projects" placeholder="例如 sim">
+          <input name="project" id="relay-project" list="dl-projects" placeholder="例如 sim / toolkit">
         </div>
         <div class="field">
-          <label>仓库路径（本机）</label>
-          <input name="cwd" value="." required>
+          <label>Agent 运行机器（写代码与 Git 所在主机）</label>
+          <select name="host" id="relay-host"></select>
+        </div>
+        <div class="field">
+          <label id="relay-cwd-label">仓库路径</label>
+          <input name="cwd" id="relay-cwd" value="." required placeholder="选机器与项目后自动带出，也可手改 worktree">
         </div>
         <div class="field">
           <label>工作分支</label>
@@ -616,18 +657,33 @@ details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
         <div class="field full">
           <label>轮换 Agent 顺序（逗号分隔，2–3 个）</label>
           <input name="agents" id="relay-agents-input" value="codex,orca:antigravity:gemini-4-neon@high" placeholder="例如 codex,orca:antigravity:gemini-4-neon@high">
-          <div class="hint" id="harness-hint">agy / antigravity 自动经 Orca 调度启动，codex 直接跑本地 CLI。</div>
+          <div class="hint" id="harness-hint">agy / antigravity 自动经 Orca 调度启动，codex 在所选 Agent 机器上运行 CLI。</div>
         </div>
         <div class="field">
           <label>验收命令（决定留下或归档退回）</label>
           <input name="accept_cmd" placeholder="例如 ./ci/accept">
         </div>
         <div class="field">
-          <label>验收执行器</label>
-          <select name="accept_executor">
-            <option value="local">本机执行</option>
-            <option value="flow">机器池 flow run</option>
+          <label>验收 / 任务执行方式（可与 Agent 机器分离）</label>
+          <select name="accept_executor" id="relay-accept-exec">
+            <option value="flow">机器池 flow run（可独立指定算力机）</option>
+            <option value="local">就在 Agent 所在机器直接执行</option>
           </select>
+        </div>
+        <div class="field" data-flow-only="relay">
+          <label>验收 / 任务目标机器（可与 Agent 机不同）</label>
+          <select name="accept_machine" id="relay-accept-machine"><option value="">自动调度（任意空闲算力机）</option></select>
+        </div>
+        <div class="field" data-flow-only="relay">
+          <label>验收槽位（可选）</label>
+          <input name="accept_slot" placeholder="留空自动选槽，例如 s0">
+        </div>
+        <div class="field" data-flow-only="relay">
+          <label>验收线程 / 内存（可选）</label>
+          <div class="row-gap">
+            <input name="accept_threads" type="number" min="1" placeholder="线程数" style="flex:1">
+            <input name="accept_mem" placeholder="内存如 16GiB" style="flex:1">
+          </div>
         </div>
         <div class="field">
           <label>总轮数上限</label>
@@ -641,6 +697,13 @@ details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
           <label>任务定义 TASK.md（保存在仓库外，不会进入 Git）</label>
           <textarea name="spec" id="relay-spec-input"></textarea>
           <div class="hint">每轮自动把最新 TASK.md 和「已测事实」表内联注入全新会话，支持运行中途在此页面修改约束，下轮自动生效。</div>
+        </div>
+        <div class="field full">
+          <div class="row-between" style="margin-bottom:6px">
+            <label style="margin:0">等效命令行（终端可直接运行）</label>
+            <button type="button" class="btn sm" onclick="copyText($('#cli-preview-relay').textContent)">复制命令</button>
+          </div>
+          <div class="cmd-chip wrap"><code id="cli-preview-relay"></code></div>
         </div>
         <div class="field full">
           <button type="submit" class="btn primary">启动 Relay 接力</button>
@@ -708,6 +771,7 @@ let state = {
   jobFilter: 'all',
   overview: null,
   templates: null,
+  harnesses: null,
   logs: {},
   logInFlight: {},
   detailInFlight: false,
@@ -860,7 +924,7 @@ function agentCardHtml(r) {
       </div>
       <div class="row-gap">${verdict}${pill(r.status)}</div>
     </div>
-    <div class="muted" style="font-size:12.5px;margin-top:6px">${esc(r.project || '-')} · <span class="mono">${esc(s.branch || r.source_ref)}</span> · 第 ${esc(curR)}/${esc(maxR)} 轮</div>
+    <div class="muted" style="font-size:12.5px;margin-top:6px">${esc(r.project || '-')} · <span class="mono">${esc(s.branch || r.source_ref)}</span>${s.host ? ` · Agent@${esc(s.host)}` : ''}${s.accept_executor === 'flow' ? ` · 验收@${esc(s.accept_machine || '机器池自动')}` : ''} · 第 ${esc(curR)}/${esc(maxR)} 轮</div>
     <div class="body-text" style="font-size:13px;margin-top:5px">${esc(s.headline || meta)}</div>
     <div class="row-between muted" style="font-size:12px;margin-top:8px">
       <span>${esc(meta)}</span>
@@ -1256,15 +1320,18 @@ function renderOverview() {
   const activeM = allMachines.filter((x) => x.state !== 'closed' && x.total_cpus > 0);
   $('#machines-online').innerHTML = allMachines.map(machineCardHtml).join('') || '<div class="empty"><p>没有已登记机器</p></div>';
 
-  // Populate Launch datalists & machine dropdown (preserve user selection)
+  // Populate Launch datalists & machine dropdowns (preserve user selection)
   const dl = $('#dl-projects');
   if (dl && !dl.children.length && (m.projects || []).length) {
     dl.innerHTML = m.projects.map((p) => `<option value="${esc(p)}">`).join('');
   }
-  const msel = $('#job-machine');
-  if (msel && msel.options.length <= 1 && activeM.length) {
-    msel.innerHTML = '<option value="">自动调度（任意空闲）</option>' + activeM.map((x) => `<option value="${esc(x.name)}">${esc(x.name)} (${x.total_cpus}核 / ${x.total_mem_gib}GiB)</option>`).join('');
-  }
+  const poolOpts = '<option value="">自动调度（任意空闲算力机）</option>' + activeM.map((x) => `<option value="${esc(x.name)}">${esc(x.name)} (${x.total_cpus}核 / ${x.total_mem_gib}GiB)</option>`).join('');
+  ['#job-machine', '#rlcr-accept-machine', '#relay-accept-machine'].forEach((sel) => {
+    const el = $(sel);
+    if (el && el.options.length <= 1 && activeM.length) el.innerHTML = poolOpts;
+  });
+  populateAgentHostSelects();
+  updateCliPreviews();
 }
 
 /* Detail View */
@@ -1406,9 +1473,10 @@ function renderDetail(r, opt = {}) {
     </div>`;
 
     const acceptCmd = cfg.accept_cmd || '';
+    const agentHost = cfg.host || s.host || '-';
     const acceptExecLabel = cfg.accept_executor === 'flow'
-      ? ('机器池 flow' + (cfg.accept_machine ? ` · ${cfg.accept_machine}` : '') + (cfg.accept_slot ? ` / ${cfg.accept_slot}` : ''))
-      : '本机执行';
+      ? ('机器池 flow' + (cfg.accept_machine ? ` · ${cfg.accept_machine}` : ' · 自动调度') + (cfg.accept_slot ? ` / ${cfg.accept_slot}` : '') + (cfg.accept_threads ? ` · ${cfg.accept_threads}C` : '') + (cfg.accept_mem ? ` · ${cfg.accept_mem}` : ''))
+      : `同 Agent 机 (${agentHost})`;
     currentCopyCmd = acceptCmd;
     const acceptCard = `<div class="card" style="margin-bottom:12px">
       <div class="row-between">
@@ -1424,8 +1492,8 @@ function renderDetail(r, opt = {}) {
     bodyHtml = `
       ${needsBanner}
       <div class="kv-grid">
-        <div class="kv"><div class="k">项目</div><div class="v">${esc(r.project || '-')}</div></div>
-        <div class="kv"><div class="k">工作分支</div><div class="v mono">${esc(s.branch || r.source_ref)}</div></div>
+        <div class="kv"><div class="k">项目 / 分支</div><div class="v mono">${esc(r.project || '-')} · ${esc(s.branch || r.source_ref)}</div></div>
+        <div class="kv"><div class="k">Agent 机 / 目录</div><div class="v mono">${esc(agentHost)} · ${esc(r.cwd || '-')}</div></div>
         <div class="kv"><div class="k">轮次进度</div><div class="v">第 ${esc(s.current_round ?? 0)} / ${esc(s.max_rounds || cfg.max_rounds || '-')} 轮</div></div>
         <div class="kv"><div class="k">${r.kind === 'rlcr' ? 'AC 覆盖 / 停滞' : '留下 / 退回'}</div><div class="v">${r.kind === 'rlcr' ? ((s.ac_total ? `${s.ac_done ?? 0}/${s.ac_total}` : '-') + ` · 停滞 ${s.stalled_streak || 0}`) : `${s.kept_count || 0} 留 / ${s.reverted_count || 0} 退`}</div></div>
       </div>
@@ -1686,6 +1754,175 @@ async function refreshAll() {
   }
 }
 
+function shQuote(v) {
+  const s = String(v ?? '');
+  if (!s) return "''";
+  if (/^[a-zA-Z0-9._/@:~+-]+$/.test(s)) return s;
+  return "'" + s.replace(/'/g, "'\\''") + "'";
+}
+
+function getAgentHosts() {
+  const m = (state.overview && state.overview.machines) || {};
+  const h = state.harnesses || {};
+  const localName = m.local_machine || h.local_machine || 'local';
+  const list = [];
+  const seen = new Set();
+  const push = (name, label) => {
+    if (!name || seen.has(name.toLowerCase())) return;
+    seen.add(name.toLowerCase());
+    list.push({ name, label });
+  };
+  for (const ah of (h.agent_hosts || [])) {
+    push(ah.name, ah.label || ah.name);
+  }
+  if (!seen.has(localName.toLowerCase())) {
+    push(localName, `${localName}（控制面宿主机）`);
+  }
+  const homes = m.project_homes || {};
+  const homeHosts = new Set();
+  Object.values(homes).forEach((mp) => {
+    if (mp && typeof mp === 'object') Object.keys(mp).forEach((k) => homeHosts.add(k));
+  });
+  const closedSet = new Set((m.machines || []).filter((x) => x.state === 'closed').map((x) => x.name));
+  [...homeHosts].sort().forEach((name) => {
+    if (!closedSet.has(name)) push(name, `${name}（SSH 节点）`);
+  });
+  return list;
+}
+
+function populateAgentHostSelects() {
+  const hosts = getAgentHosts();
+  if (!hosts.length) return;
+  const opts = hosts.map((x) => `<option value="${esc(x.name)}">${esc(x.label)}</option>`).join('');
+  ['#job-source-host', '#rlcr-host', '#relay-host'].forEach((sel) => {
+    const el = $(sel);
+    if (!el) return;
+    const prev = el.value;
+    if (el.options.length !== hosts.length) {
+      el.innerHTML = opts;
+      if (prev && [...el.options].some((o) => o.value === prev)) el.value = prev;
+    }
+  });
+  syncCwdLabels();
+}
+
+function syncCwdLabels() {
+  const pairs = [
+    ['#job-source-host', '#job-cwd-label', '代码仓库路径'],
+    ['#rlcr-host', '#rlcr-cwd-label', '仓库路径'],
+    ['#relay-host', '#relay-cwd-label', '仓库路径'],
+  ];
+  pairs.forEach(([hSel, lSel, base]) => {
+    const h = $(hSel)?.value;
+    const lbl = $(lSel);
+    if (lbl) lbl.textContent = h ? `${base}（在 ${h} 上）` : base;
+  });
+}
+
+function autoFillCwd(prefix) {
+  const host = $(`#${prefix === 'job' ? 'job-source-host' : prefix + '-host'}`)?.value || '';
+  const project = $(`#${prefix}-project`)?.value?.trim() || '';
+  const cwdEl = $(`#${prefix}-cwd`);
+  syncCwdLabels();
+  if (!cwdEl || !host || !project) return;
+  const homes = (state.overview && state.overview.machines && state.overview.machines.project_homes) || {};
+  const mapped = homes[project] && homes[project][host];
+  const cur = cwdEl.value.trim();
+  const lastAuto = cwdEl.dataset.autoCwd || '';
+  if (mapped && (!cur || cur === '.' || cur === lastAuto)) {
+    cwdEl.value = mapped;
+    cwdEl.dataset.autoCwd = mapped;
+  }
+}
+
+function syncAcceptFlowFields(prefix) {
+  const exec = $(`#${prefix}-accept-exec`)?.value || 'flow';
+  $$(`[data-flow-only="${prefix}"]`).forEach((el) => {
+    el.style.display = exec === 'flow' ? '' : 'none';
+  });
+}
+
+function updateCliPreviews() {
+  // 1. Job CLI preview
+  const jf = $('#form-job');
+  if (jf && $('#cli-preview-job')) {
+    const f = new FormData(jf);
+    const exec = f.get('executor') || 'flow';
+    const proj = String(f.get('project') || '<项目>').trim();
+    const shost = String(f.get('source_host') || '').trim();
+    const cwd = String(f.get('cwd') || '.').trim();
+    const mach = String(f.get('machine') || '').trim();
+    const slot = String(f.get('slot') || '').trim();
+    const th = String(f.get('threads') || '').trim();
+    const mem = String(f.get('mem') || '').trim();
+    const src = String(f.get('source_ref') || 'here').trim();
+    const cmd = String(f.get('command') || 'ci/accept').trim();
+    const parts = ['cf', 'run', '--executor', exec, '--project', shQuote(proj)];
+    if (shost) parts.push('--source-host', shQuote(shost));
+    if (cwd && cwd !== '.') parts.push('--cwd', shQuote(cwd));
+    if (src && src !== 'here') parts.push('--source', shQuote(src));
+    if (exec === 'flow') {
+      if (mach) parts.push('--machine', shQuote(mach));
+      if (slot) parts.push('--slot', shQuote(slot));
+      if (th) parts.push('--threads', th);
+      if (mem) parts.push('--mem', shQuote(mem));
+    }
+    parts.push('--', cmd);
+    $('#cli-preview-job').textContent = parts.join(' ');
+  }
+  // 2. RLCR CLI preview
+  const rf = $('#form-rlcr');
+  if (rf && $('#cli-preview-rlcr')) {
+    const f = new FormData(rf);
+    const parts = ['cf', 'rlcr', 'start'];
+    parts.push('--name', shQuote(String(f.get('name') || '<任务名>').trim()));
+    if (String(f.get('project') || '').trim()) parts.push('--project', shQuote(String(f.get('project')).trim()));
+    if (String(f.get('host') || '').trim()) parts.push('--host', shQuote(String(f.get('host')).trim()));
+    parts.push('--cwd', shQuote(String(f.get('cwd') || '.').trim()));
+    if (String(f.get('branch') || '').trim()) parts.push('--branch', shQuote(String(f.get('branch')).trim()));
+    parts.push('--builder', shQuote(String(f.get('builder') || 'orca:antigravity:gemini-4-neon@high').trim()));
+    parts.push('--reviewer', shQuote(String(f.get('reviewer') || 'codex').trim()));
+    const acc = String(f.get('accept_cmd') || '').trim();
+    const aexec = String(f.get('accept_executor') || 'flow').trim();
+    if (acc) {
+      parts.push('--accept', shQuote(acc), '--accept-executor', aexec);
+      if (aexec === 'flow') {
+        if (String(f.get('accept_machine') || '').trim()) parts.push('--accept-machine', shQuote(String(f.get('accept_machine')).trim()));
+        if (String(f.get('accept_slot') || '').trim()) parts.push('--accept-slot', shQuote(String(f.get('accept_slot')).trim()));
+        if (String(f.get('accept_threads') || '').trim()) parts.push('--accept-threads', String(f.get('accept_threads')).trim());
+        if (String(f.get('accept_mem') || '').trim()) parts.push('--accept-mem', shQuote(String(f.get('accept_mem')).trim()));
+      }
+    }
+    parts.push('--max-rounds', String(f.get('max_rounds') || 12), '--turn-minutes', String(f.get('turn_minutes') || 30), '--spec-file', '/tmp/plan.md');
+    $('#cli-preview-rlcr').textContent = parts.join(' ');
+  }
+  // 3. Relay CLI preview
+  const lf = $('#form-relay');
+  if (lf && $('#cli-preview-relay')) {
+    const f = new FormData(lf);
+    const parts = ['cf', 'relay', 'start'];
+    parts.push('--name', shQuote(String(f.get('name') || '<任务名>').trim()));
+    if (String(f.get('project') || '').trim()) parts.push('--project', shQuote(String(f.get('project')).trim()));
+    if (String(f.get('host') || '').trim()) parts.push('--host', shQuote(String(f.get('host')).trim()));
+    parts.push('--cwd', shQuote(String(f.get('cwd') || '.').trim()));
+    if (String(f.get('branch') || '').trim()) parts.push('--branch', shQuote(String(f.get('branch')).trim()));
+    parts.push('--agents', shQuote(String(f.get('agents') || 'codex,orca:antigravity:gemini-4-neon@high').trim()));
+    const acc = String(f.get('accept_cmd') || '').trim();
+    const aexec = String(f.get('accept_executor') || 'flow').trim();
+    if (acc) {
+      parts.push('--accept', shQuote(acc), '--accept-executor', aexec);
+      if (aexec === 'flow') {
+        if (String(f.get('accept_machine') || '').trim()) parts.push('--accept-machine', shQuote(String(f.get('accept_machine')).trim()));
+        if (String(f.get('accept_slot') || '').trim()) parts.push('--accept-slot', shQuote(String(f.get('accept_slot')).trim()));
+        if (String(f.get('accept_threads') || '').trim()) parts.push('--accept-threads', String(f.get('accept_threads')).trim());
+        if (String(f.get('accept_mem') || '').trim()) parts.push('--accept-mem', shQuote(String(f.get('accept_mem')).trim()));
+      }
+    }
+    parts.push('--max-rounds', String(f.get('max_rounds') || 10), '--turn-minutes', String(f.get('turn_minutes') || 20), '--spec-file', '/tmp/task.md');
+    $('#cli-preview-relay').textContent = parts.join(' ');
+  }
+}
+
 async function loadTemplates() {
   try {
     state.templates = await api('templates');
@@ -1694,6 +1931,8 @@ async function loadTemplates() {
   } catch (_) {}
   try {
     const h = await api('harnesses');
+    state.harnesses = h;
+    populateAgentHostSelects();
     const dl = $('#dl-roles');
     if (dl && (h.presets || []).length) {
       dl.innerHTML = h.presets.map((p) => `<option value="${esc(p.role)}">${esc(p.label)}</option>`).join('');
@@ -1702,9 +1941,13 @@ async function loadTemplates() {
     if (hint) {
       const parts = [];
       parts.push(h.orca_ready ? 'Orca 已连接（支持 antigravity / codex / pi）' : 'Orca 未连接');
+      if ((h.orca_environments || []).length) {
+        parts.push('远端 Orca 已配对：' + h.orca_environments.map((e) => e.name).join(', '));
+      }
       parts.push(h.codex_ready ? 'Codex CLI 可用' : '未检测到 Codex CLI');
-      hint.textContent = parts.join(' · ') + '；agy / antigravity 自动经 Orca 启动。';
+      hint.textContent = parts.join(' · ') + '；agy / antigravity 自动经 Orca 调度启动。';
     }
+    updateCliPreviews();
   } catch (_) {}
 }
 
@@ -1739,6 +1982,7 @@ $('#form-job').onsubmit = async (e) => {
         flow: f.get('executor') === 'flow' ? 'flow-job' : 'shell',
         executor: f.get('executor'),
         project: f.get('project'),
+        source_host: f.get('source_host'),
         machine: f.get('machine'),
         slot: f.get('slot'),
         threads: f.get('threads') ? Number(f.get('threads')) : null,
@@ -1763,9 +2007,12 @@ $('#form-rlcr').onsubmit = async (e) => {
       method: 'POST',
       body: JSON.stringify({
         kind: 'rlcr', flow: 'rlcr',
-        name: f.get('name'), project: f.get('project'), cwd: f.get('cwd'), branch: f.get('branch'),
+        name: f.get('name'), project: f.get('project'), host: f.get('host'), cwd: f.get('cwd'), branch: f.get('branch'),
         builder: f.get('builder'), reviewer: f.get('reviewer'),
         accept_cmd: f.get('accept_cmd'), accept_executor: f.get('accept_executor'),
+        accept_machine: f.get('accept_machine'), accept_slot: f.get('accept_slot'),
+        accept_threads: f.get('accept_threads') ? Number(f.get('accept_threads')) : null,
+        accept_mem: f.get('accept_mem'),
         max_rounds: Number(f.get('max_rounds') || 12), turn_minutes: Number(f.get('turn_minutes') || 30),
         spec: f.get('spec'), start: true,
       }),
@@ -1784,8 +2031,11 @@ $('#form-relay').onsubmit = async (e) => {
       method: 'POST',
       body: JSON.stringify({
         kind: 'relay', flow: 'relay',
-        name: f.get('name'), project: f.get('project'), cwd: f.get('cwd'), branch: f.get('branch'),
+        name: f.get('name'), project: f.get('project'), host: f.get('host'), cwd: f.get('cwd'), branch: f.get('branch'),
         agents: f.get('agents'), accept_cmd: f.get('accept_cmd'), accept_executor: f.get('accept_executor'),
+        accept_machine: f.get('accept_machine'), accept_slot: f.get('accept_slot'),
+        accept_threads: f.get('accept_threads') ? Number(f.get('accept_threads')) : null,
+        accept_mem: f.get('accept_mem'),
         max_rounds: Number(f.get('max_rounds') || 10), turn_minutes: Number(f.get('turn_minutes') || 20),
         spec: f.get('spec'), start: true,
       }),
@@ -1795,6 +2045,24 @@ $('#form-relay').onsubmit = async (e) => {
     openDetail(r.id);
   } catch (err) { toast('启动失败：' + err.message); }
 };
+
+['job', 'rlcr', 'relay'].forEach((prefix) => {
+  const form = $(`#form-${prefix}`);
+  if (form) {
+    form.addEventListener('input', updateCliPreviews);
+    form.addEventListener('change', updateCliPreviews);
+  }
+  const hEl = $(`#${prefix === 'job' ? 'job-source-host' : prefix + '-host'}`);
+  const pEl = $(`#${prefix}-project`);
+  if (hEl) hEl.addEventListener('change', () => { autoFillCwd(prefix); updateCliPreviews(); });
+  if (pEl) pEl.addEventListener('change', () => { autoFillCwd(prefix); updateCliPreviews(); });
+  const aEl = $(`#${prefix}-accept-exec`);
+  if (aEl) {
+    aEl.addEventListener('change', () => { syncAcceptFlowFields(prefix); updateCliPreviews(); });
+    syncAcceptFlowFields(prefix);
+  }
+});
+updateCliPreviews();
 
 refreshAll();
 loadTemplates();

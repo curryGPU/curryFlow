@@ -2,14 +2,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import webbrowser
 from pathlib import Path
+from typing import Any
 
 from .agents import AgentFlowRunner
 from .ci import CIAdapter
 from .flows import FlowRegistry
+from .machines import is_local_host
 from .runtime import LocalRunner, RevisionResolver
 from .server import ControlPlane, serve
 from .store import Store
@@ -17,6 +23,43 @@ from .store import Store
 
 def pretty(value) -> None:
     print(json.dumps(value, ensure_ascii=False, indent=2, default=str))
+
+
+def _daemon_call(method: str, path: str, payload: dict[str, Any] | None = None, *, timeout: float = 15.0) -> Any | None:
+    """Talk to a running cf daemon (local or CF_API_URL); returns None if unreachable."""
+    if os.environ.get("CF_CLI_DIRECT") == "1":
+        return None
+    base = (os.environ.get("CF_API_URL") or os.environ.get("CF_DAEMON_URL") or "http://127.0.0.1:43123").rstrip("/")
+    url = f"{base}/api/v1/{path.lstrip('/')}"
+    key = (os.environ.get("CF_WEB_KEY") or "").strip()
+    if not key:
+        kf = Path(os.environ.get("CF_HOME", Path.home() / ".local/state/curryflow")) / "web.key"
+        if kf.is_file():
+            try:
+                key = kf.read_text(encoding="utf-8").strip()
+            except OSError:
+                key = ""
+    headers: dict[str, str] = {}
+    if key:
+        headers["X-CF-Service-Key"] = key
+    data: bytes | None = None
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            err = json.loads(body).get("error") or body
+        except ValueError:
+            err = body or str(exc)
+        raise SystemExit(f"daemon error ({exc.code}): {err}")
+    except (urllib.error.URLError, OSError, TimeoutError):
+        return None
 
 
 def _read_text_arg(text: str | None, file_path: str | None) -> str | None:
@@ -43,6 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     run = sub.add_parser("run", help="create and run a local or machine-pool command")
     run.add_argument("--source", dest="source_ref", default="here")
+    run.add_argument("--source-host", default="", help="machine holding the source repository (e.g. macmini2, aimax)")
     run.add_argument("--cwd", default=".")
     run.add_argument("--kind", default="manual")
     run.add_argument("--executor", choices=["local", "flow"], default="local")
@@ -62,15 +106,18 @@ def build_parser() -> argparse.ArgumentParser:
 
         st = asub.add_parser("start", help=f"create (and optionally start) a {mode} run")
         st.add_argument("--name", required=True)
+        st.add_argument("--host", default="", help="machine where the agent & repo run (e.g. macmini2, aimax)")
         st.add_argument("--cwd", default=".")
         st.add_argument("--project")
         st.add_argument("--branch")
         st.add_argument("--spec")
         st.add_argument("--spec-file")
         st.add_argument("--accept", dest="accept_cmd", default="")
-        st.add_argument("--accept-executor", choices=["local", "flow"], default="local")
-        st.add_argument("--accept-machine", default="")
+        st.add_argument("--accept-executor", choices=["local", "flow"], default="flow")
+        st.add_argument("--accept-machine", default="", help="machine pool target for acceptance (can differ from --host)")
         st.add_argument("--accept-slot", default="")
+        st.add_argument("--accept-threads", type=int)
+        st.add_argument("--accept-mem", default="")
         st.add_argument("--max-rounds", type=int, default=12 if mode == "rlcr" else 10)
         st.add_argument("--turn-minutes", type=int, default=30 if mode == "rlcr" else 20)
         st.add_argument("--stall-limit", type=int, default=3)
@@ -182,14 +229,20 @@ def main(argv: list[str] | None = None) -> int:
         runner = LocalRunner(store)
         agents = AgentFlowRunner(store)
         if args.sub == "reset":
-            pretty(store.reset_history())
+            remote = _daemon_call("POST", "system/reset", {})
+            pretty(remote if remote is not None else store.reset_history())
             return 0
         if args.sub in {"rlcr", "relay"}:
             if args.agent_sub == "start":
+                host = str(args.host or "").strip()
+                cwd_val = args.cwd
+                if not host or is_local_host(host):
+                    cwd_val = str(Path(args.cwd).expanduser().resolve())
                 payload = {
                     "kind": args.sub,
                     "name": args.name,
-                    "cwd": args.cwd,
+                    "host": host,
+                    "cwd": cwd_val,
                     "project": args.project,
                     "branch": args.branch,
                     "spec": _read_text_arg(args.spec, args.spec_file),
@@ -197,6 +250,8 @@ def main(argv: list[str] | None = None) -> int:
                     "accept_executor": args.accept_executor,
                     "accept_machine": args.accept_machine,
                     "accept_slot": args.accept_slot,
+                    "accept_threads": args.accept_threads,
+                    "accept_mem": args.accept_mem,
                     "max_rounds": args.max_rounds,
                     "turn_minutes": args.turn_minutes,
                     "stall_limit": args.stall_limit,
@@ -209,6 +264,12 @@ def main(argv: list[str] | None = None) -> int:
                     payload["full_review_every"] = args.full_review_every
                 else:
                     payload["agents"] = args.agents
+                remote = _daemon_call("POST", "runs", payload, timeout=30.0)
+                if remote is not None:
+                    pretty(remote)
+                    return 0
+                if payload["start"]:
+                    raise SystemExit("cf daemon 未运行，无法托管后台循环；请先启动 `cf daemon --port 43123`（或加上 --no-start / --external-only）。")
                 pretty(agents.create_agent_run(payload))
                 return 0
             if args.agent_sub == "record":
@@ -229,26 +290,44 @@ def main(argv: list[str] | None = None) -> int:
                     "ac_total": args.ac_total,
                     "timed_out": args.timed_out,
                 }
-                pretty(agents.record_round(args.run_id, payload))
+                remote = _daemon_call("POST", f"runs/{urllib.parse.quote(args.run_id)}/rounds", payload)
+                pretty(remote if remote is not None else agents.record_round(args.run_id, payload))
                 return 0
             if args.agent_sub == "spec":
                 new_text = _read_text_arg(args.set, args.set_file)
                 if new_text is not None:
-                    pretty(agents.update_spec(args.run_id, new_text, actor="cli"))
+                    remote = _daemon_call(
+                        "POST",
+                        f"runs/{urllib.parse.quote(args.run_id)}/commands",
+                        {"action": "update_spec", "content": new_text},
+                    )
+                    pretty(remote if remote is not None else agents.update_spec(args.run_id, new_text, actor="cli"))
                 else:
-                    print(agents.workspace(args.run_id).read_spec())
+                    remote = _daemon_call("GET", f"runs/{urllib.parse.quote(args.run_id)}")
+                    if remote is not None and "spec" in remote:
+                        print(remote["spec"])
+                    else:
+                        print(agents.workspace(args.run_id).read_spec())
                 return 0
             if args.agent_sub == "steer":
-                pretty(agents.steer(args.run_id, args.message, actor="cli", auto_resume=args.resume))
+                remote = _daemon_call(
+                    "POST",
+                    f"runs/{urllib.parse.quote(args.run_id)}/commands",
+                    {"action": "steer", "message": args.message, "auto_resume": args.resume},
+                )
+                pretty(remote if remote is not None else agents.steer(args.run_id, args.message, actor="cli", auto_resume=args.resume))
                 return 0
-            if args.agent_sub == "pause":
-                pretty(agents.pause(args.run_id))
-                return 0
-            if args.agent_sub == "resume":
-                pretty(agents.resume(args.run_id))
-                return 0
-            if args.agent_sub == "stop":
-                pretty(agents.stop(args.run_id))
+            if args.agent_sub in {"pause", "resume", "stop"}:
+                remote = _daemon_call(
+                    "POST",
+                    f"runs/{urllib.parse.quote(args.run_id)}/commands",
+                    {"action": args.agent_sub},
+                )
+                if remote is not None:
+                    pretty(remote)
+                else:
+                    fn = getattr(agents, args.agent_sub)
+                    pretty(fn(args.run_id))
                 return 0
         if args.sub == "flow":
             if args.flow_sub == "list":
@@ -276,9 +355,42 @@ def main(argv: list[str] | None = None) -> int:
                 command = command[1:]
             if not command:
                 raise SystemExit("cf run needs a command after --")
-            cwd = str(Path(args.cwd).expanduser().resolve())
-            revision_id, _ = RevisionResolver(store).resolve(args.source_ref, cwd)
-            cfg = {"machine": args.machine or "", "slot": args.slot or "", "threads": args.threads, "mem": args.mem or ""}
+            source_host = str(args.source_host or "").strip()
+            cwd = args.cwd if (source_host and not is_local_host(source_host)) else str(Path(args.cwd).expanduser().resolve())
+            remote = _daemon_call(
+                "POST",
+                "runs",
+                {
+                    "kind": "flow-job" if args.executor == "flow" and args.kind == "manual" else args.kind,
+                    "flow": args.flow or ("flow-job" if args.executor == "flow" else "shell"),
+                    "executor": args.executor,
+                    "project": args.project,
+                    "source_host": source_host,
+                    "machine": args.machine or "",
+                    "slot": args.slot or "",
+                    "threads": args.threads,
+                    "mem": args.mem or "",
+                    "cwd": cwd,
+                    "source_ref": args.source_ref,
+                    "task": args.task,
+                    "command": command,
+                    "start": True,
+                },
+                timeout=30.0,
+            )
+            if remote is not None:
+                rid = remote.get("id", "")
+                print(rid)
+                if not args.detach and rid:
+                    while True:
+                        cur = _daemon_call("GET", f"runs/{urllib.parse.quote(rid)}") or remote
+                        if cur.get("status") not in {"queued", "running"}:
+                            pretty(cur)
+                            break
+                        time.sleep(0.5)
+                return 0
+            revision_id, _ = RevisionResolver(store).resolve(args.source_ref, cwd, source_host=source_host or None)
+            cfg = {"source_host": source_host, "machine": args.machine or "", "slot": args.slot or "", "threads": args.threads, "mem": args.mem or ""}
             rid = store.create_run(
                 kind="flow-job" if args.executor == "flow" and args.kind == "manual" else args.kind,
                 flow=args.flow or ("flow-job" if args.executor == "flow" else "shell"),
@@ -288,7 +400,7 @@ def main(argv: list[str] | None = None) -> int:
                 cwd=cwd,
                 command=command,
                 config=cfg,
-                summary={"headline": " ".join(command), "machine": args.machine, "slot": args.slot},
+                summary={"headline": " ".join(command), "source_host": source_host or None, "machine": args.machine, "slot": args.slot},
                 status="queued",
                 executor=args.executor,
                 project=args.project,
@@ -299,9 +411,15 @@ def main(argv: list[str] | None = None) -> int:
                 pretty(wait_run(store, rid))
             return 0
         if args.sub == "status":
-            pretty({"runs": store.list_runs(args.limit, args.status, args.kind)})
+            qs = urllib.parse.urlencode({k: v for k, v in [("limit", args.limit), ("status", args.status), ("kind", args.kind)] if v is not None})
+            remote = _daemon_call("GET", f"runs?{qs}")
+            pretty(remote if remote is not None else {"runs": store.list_runs(args.limit, args.status, args.kind)})
             return 0
         if args.sub == "inspect":
+            remote = _daemon_call("GET", f"runs/{urllib.parse.quote(args.run_id)}")
+            if remote is not None:
+                pretty(remote)
+                return 0
             run = store.get_run(args.run_id)
             if not run:
                 raise SystemExit(f"unknown run {args.run_id}")

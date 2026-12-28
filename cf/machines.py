@@ -4,6 +4,8 @@ import datetime
 import json
 import os
 import re
+import shlex
+import socket
 import subprocess
 import threading
 import time
@@ -11,6 +13,70 @@ from pathlib import Path
 from typing import Any
 
 from .reconcile import FlowReconciler
+
+
+def ssh_base(host: str) -> list[str]:
+    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host]
+
+
+def remote_cd_expr(cwd: str) -> str:
+    raw = str(cwd or ".").strip() or "."
+    if raw == "~":
+        return '"$HOME"'
+    if raw.startswith("~/"):
+        return '"$HOME"/' + shlex.quote(raw[2:])
+    return shlex.quote(raw)
+
+
+def is_local_host(host: str | None, local_machine: str | None = None) -> bool:
+    h = str(host or "").strip()
+    if not h or h.lower() in {"local", "localhost", "127.0.0.1"}:
+        return True
+    raw_host = socket.gethostname()
+    short_host = raw_host.split(".", 1)[0]
+    if h.lower() in {raw_host.lower(), short_host.lower()}:
+        return True
+    lm = local_machine or detect_local_machine()
+    return h.lower() == lm.lower()
+
+
+def detect_local_machine(config: dict[str, Any] | None = None, beats_by_name: dict[str, dict[str, Any]] | None = None) -> str:
+    """Resolve the pool machine name for the host running this daemon."""
+    env_name = (os.environ.get("CF_MACHINE_NAME") or os.environ.get("CF_LOCAL_MACHINE") or "").strip()
+    if env_name:
+        return env_name
+    cfg_file = Path.home() / ".config/curryflow/machine"
+    if cfg_file.is_file():
+        try:
+            text = cfg_file.read_text(encoding="utf-8").strip()
+            if text:
+                return text
+        except OSError:
+            pass
+    raw_host = socket.gethostname()
+    short_host = raw_host.split(".", 1)[0]
+    if beats_by_name:
+        for mname, beat in beats_by_name.items():
+            bhost = str(beat.get("host") or "").strip()
+            if bhost and (bhost == raw_host or bhost.split(".", 1)[0].lower() == short_host.lower()):
+                return mname
+    if config:
+        machines = config.get("machines") or {}
+        for mname in machines:
+            if mname.lower() == short_host.lower():
+                return mname
+        # Fallback: match macOS native machines if only one non-caution/non-closed native machine exists
+        if os.uname().sysname == "Darwin":
+            natives = [
+                mname for mname, mdata in machines.items()
+                if isinstance(mdata, dict) and mdata.get("runtime") == "native" and not mdata.get("closed")
+            ]
+            if len(natives) == 1:
+                return natives[0]
+            clean_natives = [m for m in natives if not (machines.get(m) or {}).get("caution")]
+            if len(clean_natives) == 1:
+                return clean_natives[0]
+    return short_host
 
 
 def parse_cpu_count(spec: Any) -> int:
@@ -95,6 +161,22 @@ class MachineInventory:
 
     def projects(self) -> list[str]:
         return sorted((self.config().get("projects") or {}).keys())
+
+    def project_homes(self, local_name: str | None = None) -> dict[str, dict[str, str]]:
+        cfg = self.config()
+        local = local_name or detect_local_machine(cfg)
+        out: dict[str, dict[str, str]] = {}
+        for proj, pinfo in (cfg.get("projects") or {}).items():
+            if not isinstance(pinfo, dict):
+                continue
+            home = pinfo.get("home")
+            if isinstance(home, dict):
+                cleaned = {str(k): str(v) for k, v in home.items() if isinstance(v, str) and v.strip()}
+                if cleaned:
+                    out[proj] = cleaned
+            elif isinstance(home, str) and home.strip():
+                out[proj] = {local: home.strip()}
+        return out
 
     def list(self) -> list[dict[str, Any]]:
         config = self.config()
@@ -413,12 +495,15 @@ class MachineInventory:
                 }
             )
 
+        local_machine = detect_local_machine(self.config(), beats_by_name)
         return {
             "available": bool(runtime.get("available")) or bool(beats_by_name),
             "telemetry_available": bool(beats_by_name),
             "telemetry_at": beat_doc.get("at"),
             "error": runtime.get("error"),
+            "local_machine": local_machine,
             "projects": self.projects(),
+            "project_homes": self.project_homes(local_machine),
             "machines": cards,
             "alerts": alerts,
             "queue": queue_jobs,

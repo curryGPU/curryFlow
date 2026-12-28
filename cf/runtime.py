@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .machines import is_local_host, remote_cd_expr, ssh_base
 from .store import Store, now
 
 
@@ -17,16 +18,27 @@ class RevisionResolver:
     def __init__(self, store: Store):
         self.store = store
 
-    def _git(self, cwd: str, *args: str) -> str | None:
+    def _git(self, cwd: str, *args: str, host: str | None = None) -> str | None:
         try:
-            p = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=20)
+            if host and not is_local_host(host):
+                cmd = [*ssh_base(host), f"cd {remote_cd_expr(cwd)} && git " + " ".join(shlex.quote(a) for a in args)]
+            else:
+                cmd = ["git", "-C", cwd, *args]
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
         except (OSError, subprocess.TimeoutExpired):
             return None
         if p.returncode:
             return None
         return p.stdout.strip()
 
-    def resolve(self, source_ref: str, cwd: str, base_revision_id: str | None = None) -> tuple[str, dict[str, Any]]:
+    def resolve(
+        self,
+        source_ref: str,
+        cwd: str,
+        base_revision_id: str | None = None,
+        *,
+        source_host: str | None = None,
+    ) -> tuple[str, dict[str, Any]]:
         if source_ref.startswith("run:"):
             parent = self.store.get_run(source_ref[4:])
             if parent and parent.get("revision_set_id"):
@@ -40,11 +52,12 @@ class RevisionResolver:
                 rid = self.store.create_revision_set(source_ref, rev.get("resolved") or {})
                 return rid, rev.get("resolved") or {}
 
-        head = self._git(cwd, "rev-parse", "HEAD")
-        branch = self._git(cwd, "symbolic-ref", "--short", "-q", "HEAD")
-        dirty = bool(self._git(cwd, "status", "--porcelain"))
+        remote = bool(source_host and not is_local_host(source_host))
+        head = self._git(cwd, "rev-parse", "HEAD", host=source_host)
+        branch = self._git(cwd, "symbolic-ref", "--short", "-q", "HEAD", host=source_host)
+        dirty = bool(self._git(cwd, "status", "--porcelain", host=source_host))
         repos: dict[str, Any] = {}
-        if not head:
+        if not head and not remote:
             root = Path(cwd)
             for child in sorted(root.iterdir()) if root.is_dir() else ():
                 if not child.is_dir():
@@ -62,12 +75,12 @@ class RevisionResolver:
             mode = "worktree" if dirty else "head"
         elif source_ref.startswith("release:"):
             tag = source_ref.split(":", 1)[1]
-            resolved = self._git(cwd, "rev-parse", tag)
+            resolved = self._git(cwd, "rev-parse", tag, host=source_host)
             head = resolved or head
             mode = "tag"
         else:
             target = "main" if source_ref == "latest-green" else source_ref
-            resolved = self._git(cwd, "rev-parse", target)
+            resolved = self._git(cwd, "rev-parse", target, host=source_host)
             head = resolved or head
             mode = "ref"
         version_path = Path(__file__).parent.parent / "VERSION"
@@ -75,11 +88,11 @@ class RevisionResolver:
         resolved_info = {
             "schema_version": 1,
             "producer_version": producer_version,
-            "source_host": socket.gethostname(),
+            "source_host": source_host if remote else socket.gethostname(),
             "source_ref": source_ref,
             "source_mode": mode,
             "repos": repos,
-            "cwd": str(Path(cwd).resolve()),
+            "cwd": cwd if remote else str(Path(cwd).resolve()),
             "branch": branch,
             "head": head,
             "dirty": dirty,
@@ -109,7 +122,10 @@ class LocalRunner:
                 return run
         if run.get("executor") == "flow":
             return self._start_flow(run)
-        attempt = self.store.create_attempt(run_id, requested={"executor": "local"})
+        cfg = run.get("config") or {}
+        source_host = str(cfg.get("source_host") or cfg.get("host") or "").strip()
+        remote_src = bool(source_host and not is_local_host(source_host))
+        attempt = self.store.create_attempt(run_id, requested={"executor": "local", "host": source_host or "local"}, machine=source_host or None)
         aid = attempt["id"]
         sid = self.store.create_step(
             run_id,
@@ -127,7 +143,12 @@ class LocalRunner:
         log_path = log_dir / "stdout.log"
         command = run["command"]
         try:
-            proc = subprocess.Popen(command, cwd=run["cwd"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            if remote_src:
+                cmd_str = command[2] if len(command) == 3 and command[0] in {"/bin/sh", "sh"} and command[1] == "-lc" else shlex.join(command)
+                ssh_cmd = [*ssh_base(source_host), f"cd {remote_cd_expr(run['cwd'])} && {cmd_str}"]
+                proc = subprocess.Popen(ssh_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            else:
+                proc = subprocess.Popen(command, cwd=run["cwd"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
         except OSError as exc:
             self.store.update_step(sid, status="infra_failed", ended_at=now(), exit_code=127, detail_json={"error": str(exc)})
             self.store.update_attempt(aid, status="infra_failed", ended_at=now(), reason=str(exc))
@@ -156,6 +177,8 @@ class LocalRunner:
 
     def _start_flow(self, run: dict[str, Any]) -> dict[str, Any]:
         cfg = run.get("config") or {}
+        source_host = str(cfg.get("source_host") or cfg.get("host") or "").strip()
+        remote_src = bool(source_host and not is_local_host(source_host))
         machine_req = str(cfg.get("machine") or "").strip()
         slot_req = str(cfg.get("slot") or "").strip()
         threads_req = cfg.get("threads")
@@ -163,7 +186,7 @@ class LocalRunner:
 
         attempt = self.store.create_attempt(
             run["id"],
-            requested={"executor": "flow", "project": run.get("project"), "machine": machine_req or "auto", "slot": slot_req or None},
+            requested={"executor": "flow", "project": run.get("project"), "source_host": source_host or "local", "machine": machine_req or "auto", "slot": slot_req or None},
             machine=machine_req or None,
             slot=slot_req or None,
         )
@@ -175,29 +198,34 @@ class LocalRunner:
             step_type="flow_job",
             argv=run["command"],
             display_cmd=shlex.join(run["command"]),
-            detail={"executor": "flow", "machine": machine_req or "auto", "slot": slot_req or None},
+            detail={"executor": "flow", "source_host": source_host or "local", "machine": machine_req or "auto", "slot": slot_req or None},
         )
         self.store.update_attempt(aid, status="running", started_at=now())
         self.store.update_step(step_id, status="running", started_at=now())
         self.store.update_run(run["id"], status="running", clear_error=True)
         try:
-            flow = self._flow_path()
-            base = [flow, "run", "--queue", "--no-wait", "--project", run.get("project") or Path(run["cwd"]).name]
+            flow_args = ["run", "--queue", "--no-wait", "--project", run.get("project") or Path(run["cwd"]).name]
             if machine_req:
-                base += ["--machine", machine_req]
+                flow_args += ["--machine", machine_req]
             if slot_req:
-                base += ["--slot", slot_req]
+                flow_args += ["--slot", slot_req]
             if threads_req:
-                base += ["--threads", str(threads_req)]
+                flow_args += ["--threads", str(threads_req)]
             if mem_req:
-                base += ["--mem", mem_req]
+                flow_args += ["--mem", mem_req]
             revision = self.store.get_revision_set(run.get("revision_set_id")) if run.get("revision_set_id") else None
             resolved = (revision or {}).get("resolved") or {}
             if run.get("source_ref") == "here" or resolved.get("source_mode") == "worktree" or not resolved.get("head"):
-                base += ["--here"]
+                flow_args += ["--here"]
             else:
-                base += ["--commit", resolved["head"]]
-            submit = subprocess.run(base + ["--", *run["command"]], cwd=run["cwd"], capture_output=True, text=True, timeout=120)
+                flow_args += ["--commit", resolved["head"]]
+            full_args = flow_args + ["--", *run["command"]]
+            if remote_src:
+                remote_cmd = f"cd {remote_cd_expr(run['cwd'])} && \"$HOME/curryflow/machines/flow\" " + " ".join(shlex.quote(x) for x in full_args)
+                submit = subprocess.run([*ssh_base(source_host), remote_cmd], capture_output=True, text=True, timeout=120)
+            else:
+                flow = self._flow_path()
+                submit = subprocess.run([flow, *full_args], cwd=run["cwd"], capture_output=True, text=True, timeout=120)
             output = (submit.stdout or "") + (submit.stderr or "")
             if submit.returncode != 0:
                 raise RuntimeError(output.strip()[-500:] or f"flow submit exit {submit.returncode}")
@@ -211,9 +239,12 @@ class LocalRunner:
                 remote_id, machine = machine, "queue"
             self._remote_jobs[run["id"]] = (machine, remote_id)
             self.store.update_attempt(aid, machine=machine, reason=None)
-            self.store.update_run(run["id"], merge_summary={"machine": machine, "slot": slot_req or None, "flow_job": job})
-            self.store.append_event("flow_submitted", run_id=run["id"], attempt_id=aid, step_id=step_id, data={"job": job, "output": output[-1000:]})
-            proc = subprocess.Popen([flow, "wait", job], cwd=run["cwd"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            self.store.update_run(run["id"], merge_summary={"machine": machine, "slot": slot_req or None, "flow_job": job, "source_host": source_host or None})
+            self.store.append_event("flow_submitted", run_id=run["id"], attempt_id=aid, step_id=step_id, data={"job": job, "source_host": source_host or "local", "output": output[-1000:]})
+            if remote_src:
+                proc = subprocess.Popen([*ssh_base(source_host), f'"$HOME/curryflow/machines/flow" wait {shlex.quote(job)}'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            else:
+                proc = subprocess.Popen([flow, "wait", job], cwd=run["cwd"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
             with self._lock:
                 self._processes[run["id"]] = proc
             log_path = self.store.root / "runs" / run["id"] / "stdout.log"
