@@ -77,6 +77,8 @@ NATIVE = (REQ.get("mconf") or {}).get("runtime") == "native"
 HAS_NUMA_SYSFS = os.path.exists("/sys/devices/system/node/has_memory")
 BASE = os.path.expanduser("~/curryflow")
 TOKEN_FILE = os.path.expanduser("~/.config/curryflow/github-token")
+RTLSIM_KEY_FILE = os.path.expanduser("~/.config/curryflow/rtlsim-key")
+RTLSIM_LIC_FILE = os.path.expanduser("~/.config/curryflow/rtlsim.lic")
 SSH_MOUNT = "/opt/cf-ssh"
 KEEP = 7 * 86400
 GRACE = 1800
@@ -322,7 +324,14 @@ def active_reservations():
                 pass
     return out
 
-CF_LABELS = ("id", "machine", "slot", "project", "commit", "branch", "who", "cmd", "start", "timeout", "cpus", "mem", "gpu", "workdir", "image", "certain", "over")
+CF_LABELS = ("id", "machine", "slot", "project", "commit", "branch", "title", "who", "cmd", "start", "timeout", "cpus", "mem", "gpu", "workdir", "image", "certain", "over")
+_B64_RE = re.compile(r"[A-Za-z0-9+/]{120,}={0,2}")
+
+
+def _compact_cmd_preview(text, limit=1600):
+    s = str(text or "")
+    s = _B64_RE.sub(lambda m: f"[base64 {len(m.group(0)) / 1024:.1f}KB]", s)
+    return s[:limit]
 
 def ps_cf(*filters, everything=False, whole=False):
     """Our containers as `docker ps` tells them, in the shape of `docker inspect`. All that flow needs stands in the labels, and ps
@@ -985,13 +994,19 @@ def op_start():
                 val = "/opt/tools/bin:" + val
             env[ek] = val
 
+        if not other:
+            if NATIVE and os.path.isfile(RTLSIM_LIC_FILE):
+                env.setdefault("RTLSIM_LICENSE_FILE", RTLSIM_LIC_FILE)
+            elif not NATIVE and os.path.isfile(os.path.join(deps_tools, "licenses", "rtlsim.lic")):
+                env.setdefault("RTLSIM_LICENSE_FILE", "/opt/tools/licenses/rtlsim.lic")
+
         if NATIVE:      # what takes every core of the machine unless told; make and ctest take one, and scripts give them CF_THREADS
             for v in ("CARGO_BUILD_JOBS", "RAYON_NUM_THREADS", "OMP_NUM_THREADS", "CURRYGPU_FUNCTIONAL_THREADS"):
                 env.setdefault(v, env["CF_THREADS"])
 
         meta = {
             "id": rid, "machine": REQ["machine"], "slot": slot_label, "project": project,
-            "commit": sha, "branch": REQ.get("branch") or "", "cmd": cmd_str, "who": REQ["who"], "start": start_ts,
+            "commit": sha, "branch": REQ.get("branch") or "", "title": REQ.get("title") or "", "cmd": cmd_str, "who": REQ["who"], "start": start_ts,
             "timeout": timeout_s, "cpus": cpus_spec, "threads": len(chosen_cpus),
             "mem": fmt_gib(req_mem), "mem_bytes": req_mem, "gpu": gpu_req, "workdir": workdir, "image": other,
         }
@@ -1036,6 +1051,7 @@ def op_start():
             "--label", f"cf.project={project}",
             "--label", f"cf.commit={sha}",
             "--label", f"cf.branch={REQ.get('branch') or ''}",
+            "--label", f"cf.title={re.sub(r'\s+', ' ', str(REQ.get('title') or '')).strip()[:180]}",
             "--label", f"cf.who={REQ['who']}",
             "--label", f"cf.cmd={clean_cmd_label}",
             "--label", f"cf.start={start_ts}",
@@ -1050,6 +1066,8 @@ def op_start():
         ]
         if os.path.isfile(TOKEN_FILE) and not bare:
             run_args.extend(["-v", f"{TOKEN_FILE}:/run/cf-gh-token:ro"])
+        if os.path.isfile(RTLSIM_KEY_FILE) and not bare:
+            run_args.extend(["-v", f"{RTLSIM_KEY_FILE}:/run/cf-rtlsim-key:ro"])
         if loopback:
             run_args.extend(["--network", "host"])
         else:
@@ -1061,6 +1079,7 @@ def op_start():
 
         inner = (
             'if [ -r /run/cf-gh-token ]; then export GH_TOKEN="$(tr -d \'\\r\\n\' </run/cf-gh-token)"; fi; '
+            'if [ -r /run/cf-rtlsim-key ]; then export RTLSIM_LICENSE_KEY="$(tr -d \'\\r\\n\' </run/cf-rtlsim-key)"; fi; '
             f'exec timeout --signal=TERM --kill-after=15 {timeout_s}s bash -c "$1"'
         )
         if len(cmd_str.encode()) > 60000:           # one argument has 128 KiB at most
@@ -1126,6 +1145,7 @@ def summarize_container(c, tail_n=40):
         "project": meta.get("project") or lb.get("cf.project") or "?",
         "commit": meta.get("commit") or lb.get("cf.commit") or "",
         "branch": meta.get("branch") or lb.get("cf.branch") or "",
+        "title": meta.get("title") or lb.get("cf.title") or "",
         "cmd": meta.get("cmd") or lb.get("cf.cmd") or "",
         "who": meta.get("who") or lb.get("cf.who") or "",
         "start": start,
@@ -1279,7 +1299,7 @@ def op_ls():
         jobs = list(pool.map(one, ctrs)) + [d for d in known.values() if d]
     for d in jobs:
         d.pop("tail", None)
-        d["cmd"] = d["cmd"][:400]           # 整个脚本常有几十 KB，几百个作业就是十几 MB
+        d["cmd"] = _compact_cmd_preview(d.get("cmd"), 1600)     # 折叠大段 base64 后保留核心脚本
     jobs.sort(key=lambda x: x.get("id") or "", reverse=True)
     print(json.dumps({"machine": machine, "jobs": jobs, "alerts": read_alerts(machine)}, ensure_ascii=False))
 
@@ -1472,7 +1492,7 @@ def job_summarize(jdir, tail_n=40):
         "slot": meta.get("slot", "c0"), "cpus": meta.get("cpus", "0-7"),
         "threads": meta.get("threads", 8), "mem": meta.get("mem", "48GiB"), "gpu": "",
         "project": meta.get("project", "?"), "commit": meta.get("commit", ""), "branch": meta.get("branch", ""),
-        "cmd": meta.get("cmd", ""), "who": meta.get("who", ""),
+        "title": meta.get("title", ""), "cmd": meta.get("cmd", ""), "who": meta.get("who", ""),
         "start": meta.get("start", 0), "log": log_p,
         "last": next((x for x in reversed(lines) if x.strip()), ""),
     }
@@ -1616,7 +1636,7 @@ def job_op_ls():
             if os.path.isfile(os.path.join(jd, "meta.json")):
                 d = job_summarize(jd, 5)
                 d.pop("tail", None)
-                d["cmd"] = d["cmd"][:400]
+                d["cmd"] = _compact_cmd_preview(d.get("cmd"), 1600)
                 jobs.append(d)
     jobs.sort(key=lambda x: x.get("id") or "", reverse=True)
     print(json.dumps({"machine": REQ["machine"], "jobs": jobs, "alerts": read_alerts(REQ["machine"])}, ensure_ascii=False))
@@ -1955,7 +1975,7 @@ def run_queued(a):
     sha, mine, br = resolve(a, project["repo"])
     now = time.time()
     t = {"id": f"q:{time.strftime('%m%d-%H%M%S')}-{os.urandom(2).hex()}", "at": now, "first": a.first or "", "machine": a.machine, "os": a.os,
-         "trusted": a.trusted, "certain": a.certain, "keep": a.keep, "not": a.not_, "threads": threads, "mem": mem, "timeout": a.timeout, "project": a.project, "commit": sha, "branch": br, "local": mine, "cwd": os.getcwd(),
+         "trusted": a.trusted, "certain": a.certain, "keep": a.keep, "not": a.not_, "threads": threads, "mem": mem, "timeout": a.timeout, "project": a.project, "commit": sha, "branch": br, "title": a.title or "", "local": mine, "cwd": os.getcwd(),
          "needs": a.needs or [], "options": [x for k in ("slot", "cpus", "gpu", "image", "platform") if getattr(a, k) for x in ("--" + k, str(getattr(a, k)))] +
          [x for x, on in (("--isolated", a.isolated), ("--keys", a.keys), ("--builds", a.builds), ("--clean", a.clean)) if on] + ["--timeout", str(a.timeout)],
          "command": a.command, "who": who(), "state": "waiting", "runs": [], "note": ""}
@@ -2019,7 +2039,7 @@ def place(t, machine):
     if t["needs"]:
         subprocess.run([sys.executable, os.path.join(ROOT, "prefix"), "--take", *t["needs"], "--machine", machine], capture_output=True, timeout=1800)
     r = subprocess.run([sys.executable, os.path.realpath(__file__), "run", "--machine", machine, *([] if "--cpus" in t["options"] else ["--threads", str(t["threads"])]), "--mem", t["mem"],
-                        "--project", t["project"], "--commit", t["commit"], *(["--branch-label", t["branch"]] if t.get("branch") else []), *(["--local-commit"] if t["local"] else []), *(["--certain"] if t.get("certain") else []), "--ticket", t["id"], *t["options"], "--no-wait", "--", *t["command"]],
+                        "--project", t["project"], "--commit", t["commit"], *(["--branch-label", t["branch"]] if t.get("branch") else []), *(["--title", t["title"]] if t.get("title") else []), *(["--local-commit"] if t["local"] else []), *(["--certain"] if t.get("certain") else []), "--ticket", t["id"], *t["options"], "--no-wait", "--", *t["command"]],
                        capture_output=True, text=True, cwd=t["cwd"] if os.path.isdir(t["cwd"]) else "/", env={**os.environ, "CF_WHO": t["who"]}, timeout=1200)
     out = r.stdout.strip().splitlines()
     if r.returncode == 0 and out and out[-1].startswith(machine + ":"):
@@ -2236,6 +2256,7 @@ def cmd_run(a):
         "op": "start",
         "mconf": m,
         "branch": br,
+        "title": a.title or "",
         "slot": a.slot,
         "threads": a.threads,
         "cpus": a.cpus,
@@ -2418,6 +2439,7 @@ def main():
     r.add_argument("--platform", help="Docker 容器架构（如 linux/arm64 或 linux/amd64）")
     r.add_argument("--image", help="用机器登记的另一个镜像（machines.json 的 images）")
     r.add_argument("--project", required=True)
+    r.add_argument("--title", "--desc", "--note", dest="title", default="", help="给控制面展示的一句话任务说明（强烈建议用于 bash -c 长脚本）")
     g = r.add_mutually_exclusive_group()
     g.add_argument("--commit")
     g.add_argument("--here", action="store_true")

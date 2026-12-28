@@ -205,6 +205,9 @@ class LocalRunner:
         self.store.update_run(run["id"], status="running", clear_error=True)
         try:
             flow_args = ["run", "--queue", "--no-wait", "--project", run.get("project") or Path(run["cwd"]).name]
+            title_req = str(cfg.get("title") or "").strip()
+            if title_req:
+                flow_args += ["--title", title_req]
             if machine_req:
                 flow_args += ["--machine", machine_req]
             if slot_req:

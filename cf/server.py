@@ -108,14 +108,16 @@ class ControlPlane:
                 command = ["/bin/sh", "-lc", command]
         if not isinstance(command, list) or not command:
             raise ValueError("command must be a non-empty list or string")
+        title = str(payload.get("title") or "").strip()
         cfg = {
             "source_host": source_host,
+            "title": title,
             "machine": payload.get("machine") or "",
             "slot": payload.get("slot") or "",
             "threads": payload.get("threads"),
             "mem": payload.get("mem") or "",
         }
-        clean_headline = " ".join(str(x) for x in command)
+        clean_headline = title or " ".join(str(x) for x in command)
         run_id = self.store.create_run(
             kind="flow-job" if payload.get("executor") == "flow" and kind == "manual" else kind,
             flow=payload.get("flow") or ("flow-job" if payload.get("executor") == "flow" else "shell"),
@@ -128,6 +130,7 @@ class ControlPlane:
             config=cfg,
             summary={
                 "headline": clean_headline,
+                "title": title or None,
                 "source_host": source_host or None,
                 "machine": cfg["machine"] or None,
                 "slot": cfg["slot"] or None,

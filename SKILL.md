@@ -121,13 +121,14 @@ curryPlan 机                收心跳、托管控制面前端、每分钟自动
 
 ### 协调原则
 1. **按授权派作业**：不点名机器用 `flow run --project <项目> --threads <N> --mem <大小> -- <命令>`（自动排队，号是 `q:...`）；点名用 `--machine <机器> --slot <槽位>`（加 `--queue` 排队）。不写重试死循环，不占用他人专用槽位。
-2. **本地 subagent 只写代码，重活归主会话**：除非明确指定，本地 subagent 只做代码阅读、分析与编辑，不建一堆 git worktree，不起无限阻塞后台进程；编译/仿真/验收由主会话经 `flow run` 放到机器池执行。
-3. **验收与合并**：用 `ci/accept --plan <改动文件...>` 筛阶段并上机器池验收；全绿后快进推 `main`。发版按 `VERSION` 升版本、打 release、校验 sha256，不跟提交走。
-4. **安全与进程铁律**：只按自己记下的 PID 停进程，禁用 `pkill -f`；token、密码、非回环 IP 不进仓库、不打印。
+2. **长脚本必带 `--title`**：派发多行 `bash -c` / 实验补丁脚本时，务必在 `flow run` 上附带一句中文 `--title "<做什么/测什么>"`（例如 `--title "148-SM v9补丁：timing-record 基准"`），控制面卡片直接显示意图，避免只看到 `bash -c`。
+3. **本地 subagent 只写代码，重活归主会话**：除非明确指定，本地 subagent 只做代码阅读、分析与编辑，不建一堆 git worktree，不起无限阻塞后台进程；编译/仿真/验收由主会话经 `flow run` 放到机器池执行。
+4. **验收与合并**：用 `ci/accept --plan <改动文件...>` 筛阶段并上机器池验收；全绿后快进推 `main`。发版按 `VERSION` 升版本、打 release、校验 sha256，不跟提交走。
+5. **安全与进程铁律**：只按自己记下的 PID 停进程，禁用 `pkill -f`；token、密码、非回环 IP 不进仓库、不打印。
 
 ### 机器池常用命令（`~/curryflow/machines/flow`）
 ```sh
-~/curryflow/machines/flow run --machine <机器> --slot <槽位> --project <项目> --threads 4 --mem 8GiB --here -- ci/accept --stage syntax
+~/curryflow/machines/flow run --machine <机器> --slot <槽位> --project <项目> --threads 4 --mem 8GiB --here --title "<一句中文说明>" -- ci/accept --stage syntax
 ~/curryflow/machines/flow run --project <项目> --threads 16 --mem 32GiB -- <命令>   # 自动选机或排队
 ~/curryflow/machines/flow run ... --no-wait -- <命令>                               # 脱离 ssh 后台运行
 ~/curryflow/machines/flow wait <机器>:<作业号>

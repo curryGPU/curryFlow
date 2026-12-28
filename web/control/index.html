@@ -529,6 +529,10 @@ details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
           <label>代码来源引用</label>
           <input name="source_ref" value="here" placeholder="here / main / commit">
         </div>
+        <div class="field">
+          <label>任务说明（可选，--title）</label>
+          <input name="title" placeholder="例如 148-SM v9补丁：timing-record 基准">
+        </div>
         <div class="field full">
           <label>执行命令</label>
           <input name="command" required placeholder="例如 ci/accept --stage syntax">
@@ -936,31 +940,62 @@ function agentCardHtml(r) {
   </div>`;
 }
 
-/* Explain complex shell/cargo/ci commands in plain Chinese */
-function explainCommand(raw) {
+/* Explain complex shell/cargo/ci commands in plain Chinese (A: explicit --title + B: smart script extraction) */
+function cleanProgressLine(last) {
+  let s = String(last || '').trim();
+  if (!s) return '';
+  s = s.replace(/\(\d+(?:,\d+){5,}\)/g, '');
+  s = s.replace(/^\[START\s+[\d:]+\]\s*/i, '');
+  s = s.replace(/\s{2,}/g, ' ').replace(/\s*:\s*/g, ': ').trim();
+  return s;
+}
+
+function foldBase64(raw) {
+  return String(raw || '').replace(/[A-Za-z0-9+/]{120,}={0,2}/g, (m) => `[已折叠内联数据 ${(m.length / 1024).toFixed(1)} KB]`);
+}
+
+function explainCommand(raw, explicitTitle = '', last = '') {
   const original = String(raw || '').trim();
-  let inner = original;
-  const bashM = original.match(/^(?:ba|z)?sh\s+-l?c\s+(['"])([\s\S]*)\1$/);
-  if (bashM) inner = bashM[2].trim();
-  inner = inner.replace(/^set\s+-[euo\s]+pipefail\s*;\s*/i, '').replace(/^set\s+-[euo]+\s*;\s*/i, '').trim();
+  const titleArg = String(explicitTitle || '').trim();
+  const cleanLast = cleanProgressLine(last);
+
+  // Unwrap single- or multi-line `bash -lc '...'` / `sh -c '...'` wrappers (even if truncated).
+  let inner = original.replace(/^\s*(?:\/bin\/)?(?:ba|z)?sh\s+-[a-zA-Z]*c\s+['"]?/, '').replace(/['"]\s*$/, '').trim();
+  inner = inner.replace(/^set\s+-[euo\s]+pipefail\s*(?:;|\n)\s*/i, '').replace(/^set\s+-[euo]+\s*(?:;|\n)\s*/i, '').trim();
 
   const tags = [];
+  if (titleArg) tags.push({ k: '任务说明', v: titleArg });
+
+  const patchM = inner.match(/git\s+apply\b[^\n]*?([\w.-]+\.(?:diff|patch))/);
+  const patchName = patchM ? patchM[1] : '';
+  if (patchName) tags.push({ k: '应用补丁', v: patchName });
+
+  const hasB64 = /[A-Za-z0-9+/]{100,}={0,2}/.test(inner) || /\[base64\s+[\d.]+KB\]/i.test(inner);
+  if (hasB64) tags.push({ k: '内联载荷', v: '包含 base64 补丁/脚本（详情可展开）' });
+
   const targetM = inner.match(/\bCARGO_TARGET_DIR=(\S+)/);
   if (targetM) tags.push({ k: '独立构建目录', v: targetM[1] });
   if (inner.includes('/usr/bin/time')) tags.push({ k: '资源计时', v: 'time -v 统计耗时与峰值内存' });
 
-  const acceptM = inner.match(/ci\/accept(?:\s+--stage\s+([\w,-]+))?(?:\s+--timeout\s+(\d+))?/);
+  const stageShM = inner.match(/(?:\.\/)?ci\/stage\.sh\s+([\w,:-]+)/);
+  const stageSh = stageShM ? stageShM[1] : '';
+  if (stageSh) tags.push({ k: 'CI 阶段', v: stageSh });
+
+  const acceptM = inner.match(/ci\/accept(?:\s+--stages?[ =]([\w,-]+))?(?:\s+--timeout\s+(\d+))?/);
   if (acceptM) {
     const stage = acceptM[1] || '全部阶段';
     if (acceptM[2]) tags.push({ k: '超时上限', v: acceptM[2] + 's' });
-    tags.unshift({ k: '验收阶段', v: stage });
-    return { title: `项目验收 · ${stage}`, tags, inner };
+    tags.push({ k: '验收阶段', v: stage });
+    return { title: titleArg || (patchName ? `${patchName} · 项目验收 ${stage}` : `项目验收 · ${stage}`), tags, inner, hasExplicitTitle: !!titleArg };
   }
+
+  const bannerM = inner.match(/echo\s+['"]\s*=+\s*(.+?)\s*=*\s*['"]/);
+  const banner = bannerM ? bannerM[1].trim() : '';
 
   const cargoM = inner.match(/\bcargo\s+(test|build|run|bench|clippy|check)\b([\s\S]*)/);
   if (cargoM) {
     const sub = cargoM[1];
-    const rest = cargoM[2] || '';
+    const rest = (cargoM[2] || '').split('\n')[0];
     const subLabel = { test: 'Rust 测试', build: 'Rust 编译', run: 'Rust 运行', bench: 'Rust 基准测试', clippy: 'Clippy 检查', check: 'Rust 语法检查' }[sub] || ('cargo ' + sub);
     const pkgM = rest.match(/(?:-p|--package)\s+([\w-]+)/);
     const pkg = pkgM ? pkgM[1] : (rest.includes('--workspace') ? '全部 workspace' : '');
@@ -980,14 +1015,43 @@ function explainCommand(raw) {
     if (beforeDash.includes('--lib')) tags.push({ k: '测试范围', v: '库内单元测试 (--lib)' });
     if (afterDash.includes('--ignored')) tags.push({ k: '重型用例', v: '仅跑 #[ignore] 慢测' });
     if (afterDash.includes('--nocapture')) tags.push({ k: '日志输出', v: '实时打印 stdout' });
-    const title = [subLabel, pkg, testName].filter(Boolean).join(' · ');
-    return { title, tags, inner };
+    const autoTitle = [patchName, subLabel, pkg, testName].filter(Boolean).join(' · ');
+    return { title: titleArg || autoTitle, tags, inner, hasExplicitTitle: !!titleArg };
   }
 
-  if (/^find\s+/.test(inner)) {
-    return { title: '查找文件 · ' + inner.slice(0, 72), tags, inner };
+  if (titleArg) return { title: titleArg, tags, inner, hasExplicitTitle: true };
+  if (stageSh) return { title: patchName ? `CI 阶段 · ${stageSh}（${patchName}）` : `CI 阶段 · ${stageSh}`, tags, inner, hasExplicitTitle: false };
+  if (banner) return { title: (patchName && !banner.includes(patchName)) ? `${patchName} · ${banner.slice(0, 100)}` : banner.slice(0, 110), tags, inner, hasExplicitTitle: false };
+
+  // Filter out common setup/boilerplate lines to find the actual workload command.
+  const bpPrefixes = [
+    'set ', 'export ', 'source ', '. ', 'rm ', 'mkdir ', 'cd ', 'cp ', 'mv ', 'ln ', 'chmod ',
+    'git checkout', 'git clean', 'git reset', 'git fetch', 'git status', 'git rev-parse', 'git apply',
+    'python3 tools/provision', 'python tools/provision', 'tools/provision',
+  ];
+  const meaningful = [];
+  for (const rawLine of inner.split('\n')) {
+    const ln = rawLine.trim();
+    if (!ln || ln === "'" || ln === '"' || ln === 'fi' || ln === 'done' || ln.startsWith('#')) continue;
+    if (/^[A-Z_][A-Z0-9_]*=/.test(ln)) continue;
+    if (bpPrefixes.some((p) => ln.startsWith(p))) continue;
+    if (/[A-Za-z0-9+/]{100,}={0,2}/.test(ln) || /\[base64\s+/i.test(ln) || ln.includes('base64 -d')) continue;
+    if (ln.includes('--version') || ln.includes('make-cuda-home')) continue;
+    meaningful.push(ln);
   }
-  return { title: inner.split('\n')[0].slice(0, 110) || original.slice(0, 110), tags, inner };
+
+  if (meaningful.length) {
+    const head = meaningful[0].slice(0, 110);
+    return { title: patchName ? `${patchName} · ${head}` : head, tags, inner, hasExplicitTitle: false };
+  }
+  const usefulLast = cleanLast && !/^(real|user|sys)\s+\d+m[\d.]+s$/i.test(cleanLast) ? cleanLast : '';
+  if (patchName && usefulLast) return { title: `${patchName} · ${usefulLast.slice(0, 96)}`, tags, inner, hasExplicitTitle: false };
+  if (patchName) return { title: `应用补丁 ${patchName} · 多步验证脚本`, tags, inner, hasExplicitTitle: false };
+  if (hasB64 && usefulLast) return { title: `内联补丁脚本 · ${usefulLast.slice(0, 96)}`, tags, inner, hasExplicitTitle: false };
+  if (hasB64) return { title: '内联补丁脚本（详见日志）', tags, inner, hasExplicitTitle: false };
+  if (usefulLast) return { title: usefulLast.slice(0, 110), tags, inner, hasExplicitTitle: false };
+  if (/^find\s+/.test(inner)) return { title: '查找文件 · ' + inner.slice(0, 72), tags, inner, hasExplicitTitle: false };
+  return { title: inner.split('\n')[0].slice(0, 110) || original.slice(0, 110), tags, inner, hasExplicitTitle: false };
 }
 
 function fmtMemBytes(bytes) {
@@ -1024,10 +1088,12 @@ function jobCardHtml(r) {
   const step = (r.steps || [])[0] || {};
   const d = step.detail || {};
   const rawCmd = d.raw_cmd || s.headline || d.clean_cmd || (r.command || []).join(' ');
-  const exp = explainCommand(rawCmd);
+  const explicitTitle = s.title || d.title || '';
+  const last = s.last || d.last || '';
+  const cleanLast = cleanProgressLine(last);
+  const exp = explainCommand(rawCmd, explicitTitle, last);
   const res = jobResourceInfo(r);
   const loc = [s.machine || d.machine || (r.executor === 'local' ? '本机' : ''), s.slot || d.slot].filter(Boolean).join(' / ');
-  const last = s.last || d.last || '';
 
   const resPills = [];
   if (res.threads > 0) {
@@ -1047,6 +1113,10 @@ function jobCardHtml(r) {
   if (res.gpu) resPills.push(`<span class="pill mono">GPU ${esc(res.gpu)}</span>`);
 
   const branch = s.branch || d.branch || (r.revision && r.revision.branch) || '';
+  const isRunning = ['running', 'queued'].includes(r.status);
+  const progressHtml = cleanLast
+    ? `<div style="font-size:12px;margin-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${isRunning ? 'var(--ink-2)' : 'var(--muted)'}">${isRunning ? '<span style="color:var(--blue);font-weight:600">当前步 · </span>' : '末行 · '}${esc(cleanLast)}</div>`
+    : '';
   return `<div class="card clickable" onclick="openDetail('${esc(r.id)}')">
     <div class="row-between">
       <div class="row-gap">
@@ -1061,7 +1131,7 @@ function jobCardHtml(r) {
     </div>
     <div style="margin-top:7px;font-weight:600;font-size:13.5px;line-height:1.45;word-break:break-word">${esc(exp.title)}</div>
     ${resPills.length ? `<div class="row-gap" style="margin-top:7px">${resPills.join('')}</div>` : ''}
-    ${last ? `<div class="muted" style="font-size:12px;margin-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">进度 · ${esc(last)}</div>` : ''}
+    ${progressHtml}
     <div class="row-between muted" style="font-size:11.5px;margin-top:6px">
       <span class="mono">${esc(r.id)}${s.commit ? ' · Git ' + esc(s.commit) : ''}</span>
       <span>${fmtAgo(r.updated_at)}</span>
@@ -1568,7 +1638,7 @@ function renderDetail(r, opt = {}) {
     const step = (r.steps || [])[0] || {};
     const d = step.detail || {};
     const rawCmd = d.raw_cmd || s.headline || d.clean_cmd || (r.command || []).join(' ');
-    const exp = explainCommand(rawCmd);
+    const exp = explainCommand(rawCmd, s.title || d.title || '', s.last || d.last || '');
     const res = jobResourceInfo(r);
     const loc = [s.machine || d.machine || (r.executor === 'local' ? '本机' : '-'), s.slot || d.slot].filter(Boolean).join(' / ');
     const commit = (s.commit || (d.commit ? String(d.commit).slice(0, 9) : '') || (r.revision && r.revision.head ? String(r.revision.head).slice(0, 9) : '') || '-');
@@ -1638,8 +1708,8 @@ function renderDetail(r, opt = {}) {
         </div>
         <div style="margin-top:4px;font-size:14px;font-weight:600">${esc(exp.title)}</div>
         ${breakdownHtml}
-        <div class="cmd-chip wrap" style="margin-top:10px"><code>${esc(rawCmd)}</code></div>
-        ${(s.last || d.last) ? `<div class="muted" style="font-size:12.5px;margin-top:8px">最后进度：${esc(s.last || d.last)}</div>` : ''}
+        <div class="cmd-chip wrap" style="margin-top:10px"><code>${esc(foldBase64(rawCmd))}</code></div>
+        ${(s.last || d.last) ? `<div class="muted" style="font-size:12.5px;margin-top:8px">当前进度：${esc(cleanProgressLine(s.last || d.last))}</div>` : ''}
       </div>
       <div class="card" style="margin-top:12px">
         <div class="row-between" style="margin-bottom:8px">
@@ -1657,7 +1727,9 @@ function renderDetail(r, opt = {}) {
       </details>`;
   }
 
-  const headTitle = isAgent ? (r.task || r.id) : explainCommand(((r.steps || [])[0]?.detail?.raw_cmd) || r.task || (r.command || []).join(' ')).title;
+  const headTitle = isAgent
+    ? (r.task || r.id)
+    : explainCommand(((r.steps || [])[0]?.detail?.raw_cmd) || r.task || (r.command || []).join(' '), s.title || ((r.steps || [])[0]?.detail?.title) || '', s.last || ((r.steps || [])[0]?.detail?.last) || '').title;
   $('#detail-root').innerHTML = `
     <div class="row-between" style="margin-bottom:12px">
       <div class="row-gap">
@@ -1930,8 +2002,10 @@ function updateCliPreviews() {
     const th = String(f.get('threads') || '').trim();
     const mem = String(f.get('mem') || '').trim();
     const src = String(f.get('source_ref') || 'here').trim();
+    const title = String(f.get('title') || '').trim();
     const cmd = String(f.get('command') || 'ci/accept').trim();
     const parts = ['cf', 'run', '--executor', exec, '--project', shQuote(proj)];
+    if (title) parts.push('--title', shQuote(title));
     if (shost) parts.push('--source-host', shQuote(shost));
     if (cwd && cwd !== '.') parts.push('--cwd', shQuote(cwd));
     if (src && src !== 'here') parts.push('--source', shQuote(src));
@@ -2055,6 +2129,7 @@ $('#form-job').onsubmit = async (e) => {
         flow: f.get('executor') === 'flow' ? 'flow-job' : 'shell',
         executor: f.get('executor'),
         project: f.get('project'),
+        title: f.get('title'),
         source_host: f.get('source_host'),
         machine: f.get('machine'),
         slot: f.get('slot'),

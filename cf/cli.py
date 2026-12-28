@@ -97,6 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--mem")
     run.add_argument("--flow")
     run.add_argument("--task")
+    run.add_argument("--title", "--note", dest="title", default="", help="human-readable title displayed on control plane cards")
     run.add_argument("--detach", action="store_true")
     run.add_argument("command", nargs=argparse.REMAINDER)
 
@@ -373,6 +374,7 @@ def main(argv: list[str] | None = None) -> int:
                     "cwd": cwd,
                     "source_ref": args.source_ref,
                     "task": args.task,
+                    "title": args.title,
                     "command": command,
                     "start": True,
                 },
@@ -390,17 +392,17 @@ def main(argv: list[str] | None = None) -> int:
                         time.sleep(0.5)
                 return 0
             revision_id, _ = RevisionResolver(store).resolve(args.source_ref, cwd, source_host=source_host or None)
-            cfg = {"source_host": source_host, "machine": args.machine or "", "slot": args.slot or "", "threads": args.threads, "mem": args.mem or ""}
+            cfg = {"source_host": source_host, "title": args.title, "machine": args.machine or "", "slot": args.slot or "", "threads": args.threads, "mem": args.mem or ""}
             rid = store.create_run(
                 kind="flow-job" if args.executor == "flow" and args.kind == "manual" else args.kind,
                 flow=args.flow or ("flow-job" if args.executor == "flow" else "shell"),
-                task=args.task or " ".join(command),
+                task=args.task or args.title or " ".join(command),
                 source_ref=args.source_ref,
                 revision_set_id=revision_id,
                 cwd=cwd,
                 command=command,
                 config=cfg,
-                summary={"headline": " ".join(command), "source_host": source_host or None, "machine": args.machine, "slot": args.slot},
+                summary={"headline": args.title or " ".join(command), "title": args.title or None, "source_host": source_host or None, "machine": args.machine, "slot": args.slot},
                 status="queued",
                 executor=args.executor,
                 project=args.project,

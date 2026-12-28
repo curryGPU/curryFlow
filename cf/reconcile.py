@@ -51,6 +51,15 @@ def _mem_gib(spec: Any) -> float | None:
 
 _RETIRED_CI_RE = re.compile(r"(?:^|\s)OF_CI=yes\b|^#\s*ci\s+[^:]+:\s*(?:fetch|run)\b", re.MULTILINE)
 _STAGE_RE = re.compile(r"ci/accept\s+--stages?[ =]([\w,-]+)")
+_STAGE_SH_RE = re.compile(r"(?:\./)?ci/stage\.sh\s+([\w,:-]+)")
+_PATCH_RE = re.compile(r"git\s+apply\b[^\n]*?([\w.-]+\.(?:diff|patch))")
+_BANNER_RE = re.compile(r"""echo\s+['"]\s*=+\s*(.+?)\s*=*\s*['"]""")
+_B64_CHUNK_RE = re.compile(r"[A-Za-z0-9+/]{100,}={0,2}")
+_BOILERPLATE_PREFIXES = (
+    "set ", "export ", "source ", ". ", "rm ", "mkdir ", "cd ", "cp ", "mv ", "ln ", "chmod ",
+    "git checkout", "git clean", "git reset", "git fetch", "git status", "git rev-parse",
+    "python3 tools/provision", "python tools/provision", "tools/provision",
+)
 
 
 class FlowReconciler:
@@ -209,22 +218,73 @@ class FlowReconciler:
         return bool(_RETIRED_CI_RE.search(raw))
 
     @staticmethod
+    def clean_progress(last: str) -> str:
+        s = str(last or "").strip()
+        if not s:
+            return ""
+        # Strip noisy CPU affinity lists like "(0,64,1,65,2,66,...)"
+        s = re.sub(r"\(\d+(?:,\d+){5,}\)", "", s)
+        s = re.sub(r"^\[START\s+[\d:]+\]\s*", "", s)
+        s = re.sub(r"\s{2,}", " ", s).strip()
+        return s[:160]
+
+    @staticmethod
     def clean_command(job: dict[str, Any]) -> str:
-        raw = str(job.get("cmd") or job.get("last") or "flow job").strip()
-        stages = _STAGE_RE.findall(raw)
+        title = str(job.get("title") or "").strip()
+        if title:
+            return title[:180]
+        raw = str(job.get("cmd") or "").strip()
+        last = FlowReconciler.clean_progress(str(job.get("last") or ""))
+        if not raw:
+            return last or "flow job"
+
+        # Unwrap single- or multi-line `bash -lc '...'` / `sh -c '...'` wrappers (even if truncated).
+        stripped = re.sub(r"^\s*(?:/bin/)?(?:ba|z)?sh\s+-[a-zA-Z]*c\s+['\"]?", "", raw)
+        stripped = re.sub(r"['\"]\s*$", "", stripped)
+
+        stages = _STAGE_RE.findall(stripped)
         if stages:
             uniq = list(dict.fromkeys(stages))
             return f"ci/accept --stage {','.join(uniq)}"
-        # Strip shell wrappers and boilerplate setup lines to surface the real command.
-        stripped = re.sub(r"^\s*(?:ba|z)?sh\s+-l?c\s+['\"]?", "", raw)
+
+        patch_m = _PATCH_RE.search(stripped)
+        patch_name = patch_m.group(1) if patch_m else ""
+        stage_sh_m = _STAGE_SH_RE.search(stripped)
+        stage_sh = stage_sh_m.group(1) if stage_sh_m else ""
+        banner_m = _BANNER_RE.search(stripped)
+        banner = banner_m.group(1).strip() if banner_m else ""
+
+        if stage_sh:
+            core = f"CI 阶段 · {stage_sh}"
+            return f"{patch_name} · {core}" if patch_name else core
+        if banner:
+            return f"{patch_name} · {banner[:120]}" if (patch_name and patch_name not in banner) else banner[:140]
+
+        meaningful: list[str] = []
         for line in stripped.splitlines():
-            line = line.strip()
-            if not line:
+            ln = line.strip()
+            if not ln or ln in {"'", '"', "fi", "done", "esac"} or ln.startswith("#"):
                 continue
-            if line.startswith(("#", "export ", "set ")) or re.match(r"^[A-Z_][A-Z0-9_]*=", line):
+            if re.match(r"^[A-Z_][A-Z0-9_]*=", ln):
                 continue
-            return line[:220]
-        return raw.splitlines()[0][:220] if raw else "flow job"
+            if any(ln.startswith(p) for p in _BOILERPLATE_PREFIXES):
+                continue
+            if _B64_CHUNK_RE.search(ln) or "[base64 " in ln or "base64 -d" in ln:
+                continue
+            if "--version" in ln or "make-cuda-home" in ln or ln.startswith("git apply"):
+                continue
+            meaningful.append(ln)
+
+        if meaningful:
+            head = meaningful[0][:140]
+            return f"{patch_name} · {head}" if patch_name else head
+        if patch_name and last:
+            return f"{patch_name} · {last[:110]}"
+        if patch_name:
+            return f"应用补丁 {patch_name}"
+        if last:
+            return last
+        return stripped.splitlines()[0][:160] if stripped else "flow job"
 
     def reconcile(self) -> int:
         snapshot = self.snapshot()
@@ -258,6 +318,7 @@ class FlowReconciler:
         peak_gib = round(peak_bytes / (1024 ** 3), 2) if peak_bytes > 0 else None
         mem_quota_gib = _mem_gib(job.get("mem"))
         branch = str(job.get("branch") or "").strip() or self.resolve_branch(project, job.get("commit"))
+        title = str(job.get("title") or "").strip()
         detail = {
             "source": "flow",
             "machine": machine,
@@ -271,6 +332,7 @@ class FlowReconciler:
             "gpu": job.get("gpu") or "",
             "commit": job.get("commit"),
             "branch": branch,
+            "title": title,
             "flow_id": job.get("id"),
             "reason": job.get("reason"),
             "note": job.get("note"),
@@ -286,6 +348,7 @@ class FlowReconciler:
         flow_updated = flow_end or (now() if running else flow_start)
         summary = {
             "headline": clean_cmd,
+            "title": title or None,
             "machine": machine,
             "slot": job.get("slot"),
             "threads": threads,
