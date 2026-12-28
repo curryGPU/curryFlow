@@ -435,10 +435,13 @@ details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
       <h2>Agent 编排 <span class="sub">任务定义存放于仓库外，零 Git 污染</span></h2>
       <div class="row-gap">
         <div class="seg" id="agent-filter">
-          <button class="active" data-f="all">全部</button>
+          <button class="active" data-f="all">按状态分组</button>
+          <button data-f="running">运行中</button>
+          <button data-f="attention">待拍板/暂停</button>
+          <button data-f="passed">已完成</button>
+          <button data-f="failed">失败</button>
           <button data-f="rlcr">RLCR</button>
           <button data-f="relay">Relay</button>
-          <button data-f="active">进行中</button>
         </div>
         <button class="btn primary sm" onclick="openLaunch('rlcr')">+ 发起</button>
       </div>
@@ -1066,6 +1069,30 @@ function jobCardHtml(r) {
   </div>`;
 }
 
+function renderGroupedAgents(agents) {
+  if (!agents.length) {
+    return `<div class="empty"><h3>当前筛选下没有 Agent 任务</h3><p>支持通过 Web 直接发起，或在聊天里用 curryflow skill 自动同步上屏。</p><button class="btn primary sm" onclick="openLaunch('rlcr')">+ 发起 RLCR / Relay</button></div>`;
+  }
+  const buckets = [
+    { key: 'attention', title: '待你拍板 / 已暂停', dot: 'var(--gold-ink)', items: agents.filter((r) => ['needs_human', 'paused'].includes(r.status)), collapse: false },
+    { key: 'running', title: '运行中 / 排队中', dot: 'var(--blue)', items: agents.filter((r) => ['running', 'queued'].includes(r.status)), collapse: false },
+    { key: 'failed', title: '执行失败 / 异常', dot: 'var(--red)', items: agents.filter((r) => ['code_failed', 'infra_failed'].includes(r.status)), collapse: false },
+    { key: 'passed', title: '已完成', dot: 'var(--green)', items: agents.filter((r) => r.status === 'passed'), collapse: false },
+    { key: 'cancelled', title: '已取消', dot: 'var(--muted)', items: agents.filter((r) => r.status === 'cancelled'), collapse: true },
+  ];
+  const known = new Set(['needs_human', 'paused', 'running', 'queued', 'code_failed', 'infra_failed', 'passed', 'cancelled']);
+  const other = agents.filter((r) => !known.has(r.status));
+  if (other.length) buckets.push({ key: 'other', title: '其他状态', dot: 'var(--muted)', items: other, collapse: false });
+
+  return buckets.filter((b) => b.items.length).map((b) => {
+    const header = `<span style="display:inline-flex;align-items:center;gap:7px;font-weight:700;font-size:14px"><span style="color:${b.dot}">●</span> ${b.title} <span class="pill mono">${b.items.length}</span></span>`;
+    if (b.collapse && b.items.length > 2) {
+      return `<details class="diag" style="margin-top:4px"><summary>${header} <span class="muted" style="font-weight:400;font-size:12px;margin-left:6px">点击展开查看</span></summary><div class="stack" style="margin-top:10px">${b.items.map(agentCardHtml).join('')}</div></details>`;
+    }
+    return `<div style="margin-top:4px"><div class="row-between" style="margin-bottom:8px">${header}</div><div class="stack">${b.items.map(agentCardHtml).join('')}</div></div>`;
+  }).join('');
+}
+
 function renderGroupedJobs(jobs) {
   if (!jobs.length) return '<div class="empty"><h3>暂无匹配的机器作业</h3><p>发起新作业或切换筛选条件查看。</p></div>';
   const buckets = [
@@ -1241,10 +1268,29 @@ function renderOverview() {
       <div class="foot">${(m.alerts || []).length ? (m.alerts.length + ' 条告警') : '机器池心跳正常'}</div>
     </div>`;
 
-  // Overview Agents
-  const agList = (ov.agents || []).slice(0, 5);
-  $('#ov-agents').innerHTML = agList.length
-    ? agList.map(agentCardHtml).join('')
+  // Overview Agents: separated clearly by status (needs_human/paused -> running -> recent ended)
+  const allAgents = ov.agents || [];
+  const agAttention = allAgents.filter((r) => ['needs_human', 'paused'].includes(r.status));
+  const agRunning = allAgents.filter((r) => ['running', 'queued'].includes(r.status));
+  const agDone = allAgents.filter((r) => ['code_failed', 'infra_failed', 'passed'].includes(r.status)).slice(0, Math.max(2, 5 - agAttention.length - agRunning.length));
+  const agCancelledCount = allAgents.filter((r) => r.status === 'cancelled').length;
+  const agParts = [];
+  if (agAttention.length) {
+    agParts.push(`<div class="muted" style="font-size:12px;font-weight:600"><span style="color:var(--gold-ink)">●</span> 待拍板 / 已暂停 (${agAttention.length})</div>` + agAttention.map(agentCardHtml).join(''));
+  }
+  if (agRunning.length) {
+    agParts.push(`<div class="muted" style="font-size:12px;font-weight:600;margin-top:${agParts.length ? 4 : 0}px"><span style="color:var(--blue)">●</span> 运行中 (${agRunning.length})</div>` + agRunning.map(agentCardHtml).join(''));
+  }
+  if (agDone.length) {
+    agParts.push(`<div class="muted" style="font-size:12px;font-weight:600;margin-top:${agParts.length ? 4 : 0}px"><span style="color:var(--green)">●</span> 最近结束 (${agDone.length})</div>` + agDone.map(agentCardHtml).join(''));
+  }
+  if (agCancelledCount && !agParts.length) {
+    agParts.push(`<div class="muted" style="font-size:12px;font-weight:600"><span style="color:var(--muted)">●</span> 已取消 (${agCancelledCount})</div>` + allAgents.filter((r) => r.status === 'cancelled').slice(0, 3).map(agentCardHtml).join(''));
+  } else if (agCancelledCount) {
+    agParts.push(`<div class="row-between muted" style="font-size:12px;padding:4px 2px"><span>另有 ${agCancelledCount} 条已取消任务</span><button class="btn sm" onclick="state.agentFilter='all';showView('agents');renderOverview()">查看全部</button></div>`);
+  }
+  $('#ov-agents').innerHTML = agParts.length
+    ? agParts.join('')
     : `<div class="empty"><h3>还没有 RLCR / Relay 任务</h3><p>任务定义将保存在代码库外部，零 Git 污染，支持随时改约束与人工 Steer。</p><button class="btn primary sm" onclick="openLaunch('rlcr')">+ 发起第一个 Agent 任务</button></div>`;
 
   // Overview Jobs: prioritize active & non-cancelled recent runs, separated clearly
@@ -1284,15 +1330,22 @@ function renderOverview() {
   $('#ov-pool-sub').textContent = `${totals.online || 0} / ${totals.total || 0} 台在线 · ` + (hasTelemetry ? `实测忙核 ${kpiCpuVal}/${kpiCpuMax} · 内存 ${kpiMemVal}/${kpiMemMax} GiB` : `已用 ${totals.used_cpus || 0}/${totals.total_cpus || 0} 核`);
   $('#ov-machines').innerHTML = allMachines.map(machineCardHtml).join('') || '<div class="empty"><p>未发现已登记机器</p></div>';
 
-  // Populate Agents view
-  const filteredAgents = (ov.agents || []).filter((r) => {
-    if (state.agentFilter === 'all') return true;
-    if (state.agentFilter === 'active') return ['running', 'queued', 'paused', 'needs_human'].includes(r.status);
-    return r.kind === state.agentFilter;
-  });
-  $('#agents-list').innerHTML = filteredAgents.length
-    ? filteredAgents.map(agentCardHtml).join('')
-    : `<div class="empty"><h3>当前筛选下没有 Agent 任务</h3><p>支持通过 Web 直接发起，或在聊天里用 curryflow skill 自动同步上屏。</p><button class="btn primary sm" onclick="openLaunch('rlcr')">+ 发起 RLCR / Relay</button></div>`;
+  // Populate Agents view (grouped by status for all / rlcr / relay)
+  $$('#agent-filter button').forEach((x) => x.classList.toggle('active', x.dataset.f === state.agentFilter));
+  if (['all', 'rlcr', 'relay'].includes(state.agentFilter)) {
+    const subset = state.agentFilter === 'all' ? (ov.agents || []) : (ov.agents || []).filter((r) => r.kind === state.agentFilter);
+    $('#agents-list').innerHTML = renderGroupedAgents(subset);
+  } else {
+    const filteredAgents = (ov.agents || []).filter((r) => {
+      if (state.agentFilter === 'running') return ['running', 'queued'].includes(r.status);
+      if (state.agentFilter === 'attention') return ['needs_human', 'paused'].includes(r.status);
+      if (state.agentFilter === 'failed') return ['code_failed', 'infra_failed'].includes(r.status);
+      return r.status === state.agentFilter;
+    });
+    $('#agents-list').innerHTML = filteredAgents.length
+      ? filteredAgents.map(agentCardHtml).join('')
+      : `<div class="empty"><h3>当前筛选下没有 Agent 任务</h3><p>支持通过 Web 直接发起，或在聊天里用 curryflow skill 自动同步上屏。</p><button class="btn primary sm" onclick="openLaunch('rlcr')">+ 发起 RLCR / Relay</button></div>`;
+  }
 
   // Populate Jobs view (grouped by status when filter === 'all')
   $$('#job-filter button').forEach((x) => x.classList.toggle('active', x.dataset.f === state.jobFilter));
