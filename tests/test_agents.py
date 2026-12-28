@@ -28,16 +28,23 @@ class AgentFlowTests(unittest.TestCase):
         self.old_home = os.environ.get("CF_HOME")
         self.old_flow = os.environ.get("CF_FLOW_BIN")
         self.old_machines = os.environ.get("CF_MACHINES_JSON")
+        self.old_status = os.environ.get("CF_STATUS_JSON")
         os.environ["CF_HOME"] = str(self.root / "cf_home")
         os.environ["CF_FLOW_BIN"] = str(self.root / "nonexistent_flow")
         os.environ["CF_MACHINES_JSON"] = str(self.root / "nonexistent_machines.json")
+        os.environ["CF_STATUS_JSON"] = str(self.root / "nonexistent_status.json")
         self.store = Store(self.root / "cf_home/control.db")
         self.agents = AgentFlowRunner(self.store)
 
     def tearDown(self):
         self.agents.shutdown()
         self.store.close()
-        for key, old in (("CF_HOME", self.old_home), ("CF_FLOW_BIN", self.old_flow), ("CF_MACHINES_JSON", self.old_machines)):
+        for key, old in (
+            ("CF_HOME", self.old_home),
+            ("CF_FLOW_BIN", self.old_flow),
+            ("CF_MACHINES_JSON", self.old_machines),
+            ("CF_STATUS_JSON", self.old_status),
+        ):
             if old is None:
                 os.environ.pop(key, None)
             else:
@@ -160,6 +167,63 @@ class AgentFlowTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             app.shutdown()
+
+
+    def test_machine_inventory_merges_beat_telemetry(self):
+        from cf.machines import MachineInventory
+
+        mfile = self.root / "machines.json"
+        sfile = self.root / "status.json"
+        mfile.write_text(
+            json.dumps(
+                {
+                    "machines": {
+                        "node1": {
+                            "runtime": "docker",
+                            "auto": True,
+                            "pool": {"cpus": "0-15", "mem": "64GiB", "gpus": [0]},
+                            "slots": {"s0": {"threads": 8, "mem": "32GiB"}},
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        gib = 1024 ** 3
+        sfile.write_text(
+            json.dumps(
+                {
+                    "at": "2026-12-27T22:58:00+0800",
+                    "machines": [
+                        {
+                            "name": "node1",
+                            "beat": {
+                                "threads": 32,
+                                "busy": 6.5,
+                                "load": 7.25,
+                                "mem": {"total": 128 * gib, "avail": 80 * gib},
+                                "gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 4090", "util": 42, "mem_used": 10 * gib, "mem_total": 24 * gib}],
+                                "disks": [{"mount": "/", "total": 500 * gib, "free": 100 * gib}],
+                                "alerts": [],
+                            },
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.environ["CF_MACHINES_JSON"] = str(mfile)
+        os.environ["CF_STATUS_JSON"] = str(sfile)
+        summary = MachineInventory().summary()
+        self.assertTrue(summary["telemetry_available"])
+        node = summary["machines"][0]
+        self.assertEqual(node["host_cpus"], 32)
+        self.assertEqual(node["host_busy_cpus"], 6.5)
+        self.assertEqual(node["host_mem_used_gib"], 48.0)
+        self.assertEqual(node["host_mem_total_gib"], 128.0)
+        self.assertEqual(node["gpu_stats"][0]["name"], "RTX 4090")
+        self.assertEqual(node["gpu_stats"][0]["util"], 42)
+        self.assertEqual(node["disks"][0]["used_pct"], 80.0)
 
 
 if __name__ == "__main__":

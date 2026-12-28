@@ -78,16 +78,18 @@ def daemon_request(method: str, path: str, body: dict[str, Any] | None = None, t
         return 503, {"error": f"daemon unavailable: {type(exc).__name__}"}
 
 
-def daemon_stream(path: str):
+def daemon_stream(path: str, last_event_id: str | None = None):
     base, key = daemon_config()
     url = base + path
     headers = {"Accept": "text/event-stream"}
+    if last_event_id:
+        headers["Last-Event-ID"] = last_event_id
     if key:
         headers["X-CF-Service-Key"] = key
         separator = "&" if "?" in url else "?"
         url += separator + urllib.parse.urlencode({"key": key})
     request = urllib.request.Request(url, headers=headers, method="GET")
-    return urllib.request.urlopen(request, timeout=30)
+    return urllib.request.urlopen(request, timeout=300)
 
 
 def daemon_context() -> dict[str, Any]:
@@ -196,7 +198,7 @@ class Handler(BaseHTTPRequestHandler):
         upstream_path = f"/api/v1/{rel}" + (f"?{query}" if query else "")
         if rel == "events/stream":
             try:
-                upstream = daemon_stream(upstream_path)
+                upstream = daemon_stream(upstream_path, self.headers.get("Last-Event-ID"))
             except (OSError, urllib.error.URLError) as exc:
                 return self.send_json(503, {"error": f"daemon stream unavailable: {type(exc).__name__}"})
             self.send_response(200)
