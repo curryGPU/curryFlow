@@ -77,11 +77,11 @@ def build_parser() -> argparse.ArgumentParser:
         st.add_argument("--external-only", action="store_true", help="register run for chat-skill syncing without daemon loop")
         st.add_argument("--no-start", action="store_true")
         if mode == "rlcr":
-            st.add_argument("--builder", default="claude")
+            st.add_argument("--builder", default="orca:antigravity:gemini-4-neon@high")
             st.add_argument("--reviewer", default="codex")
             st.add_argument("--full-review-every", type=int, default=5)
         else:
-            st.add_argument("--agents", default="codex,agy", help="comma-separated agent roles")
+            st.add_argument("--agents", default="codex,orca:antigravity:gemini-4-neon@high", help="comma-separated agent roles")
 
         rec = asub.add_parser("record", help=f"record/update one {mode} round from an external session")
         rec.add_argument("run_id")

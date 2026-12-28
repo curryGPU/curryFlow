@@ -553,12 +553,14 @@ details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
           <input name="branch" placeholder="留空自动用 rlcr/<任务名>">
         </div>
         <div class="field">
-          <label>Builder 角色（Harness[:Model]）</label>
-          <input name="builder" value="claude" placeholder="claude / codex / agy / codex:gpt-5.4">
+          <label>Builder 角色（Orca / Codex）</label>
+          <input name="builder" id="rlcr-builder-input" list="dl-roles" value="orca:antigravity:gemini-4-neon@high" placeholder="orca:antigravity:gemini-4-neon@high / codex">
+          <div class="hint">填写 agy / antigravity / orca:* 会自动通过本机 Orca 拉起（共用 Orca 账号，侧栏实时可见）；codex 直接跑本地 CLI。</div>
         </div>
         <div class="field">
           <label>Reviewer 角色（每轮全新只读）</label>
-          <input name="reviewer" value="codex" placeholder="codex / agy / claude">
+          <input name="reviewer" id="rlcr-reviewer-input" list="dl-roles" value="codex" placeholder="codex / orca:antigravity:gemini-4-carbon@high">
+          <div class="hint">推荐与 Builder 不同家模型交叉评审。</div>
         </div>
         <div class="field">
           <label>验收命令（可选）</label>
@@ -610,7 +612,8 @@ details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
         </div>
         <div class="field full">
           <label>轮换 Agent 顺序（逗号分隔，2–3 个）</label>
-          <input name="agents" value="codex,agy" placeholder="例如 claude,codex,agy">
+          <input name="agents" id="relay-agents-input" value="codex,orca:antigravity:gemini-4-neon@high" placeholder="例如 codex,orca:antigravity:gemini-4-neon@high">
+          <div class="hint" id="harness-hint">agy / antigravity 自动经 Orca 调度启动，codex 直接跑本地 CLI。</div>
         </div>
         <div class="field">
           <label>验收命令（决定留下或归档退回）</label>
@@ -642,6 +645,7 @@ details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
       </form>
     </div>
     <datalist id="dl-projects"></datalist>
+    <datalist id="dl-roles"></datalist>
   </section>
 
   <!-- 6. RUN DETAIL -->
@@ -1628,6 +1632,20 @@ async function loadTemplates() {
     state.templates = await api('templates');
     if ($('#rlcr-spec-input') && !$('#rlcr-spec-input').value) $('#rlcr-spec-input').value = state.templates.rlcr || '';
     if ($('#relay-spec-input') && !$('#relay-spec-input').value) $('#relay-spec-input').value = state.templates.relay || '';
+  } catch (_) {}
+  try {
+    const h = await api('harnesses');
+    const dl = $('#dl-roles');
+    if (dl && (h.presets || []).length) {
+      dl.innerHTML = h.presets.map((p) => `<option value="${esc(p.role)}">${esc(p.label)}</option>`).join('');
+    }
+    const hint = $('#harness-hint');
+    if (hint) {
+      const parts = [];
+      parts.push(h.orca_ready ? 'Orca 已连接（支持 antigravity / codex / pi）' : 'Orca 未连接');
+      parts.push(h.codex_ready ? 'Codex CLI 可用' : '未检测到 Codex CLI');
+      hint.textContent = parts.join(' · ') + '；agy / antigravity 自动经 Orca 启动。';
+    }
   } catch (_) {}
 }
 

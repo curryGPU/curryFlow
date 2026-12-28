@@ -411,6 +411,271 @@ def parse_first_line_summary(text: str) -> str:
     return "completed turn"
 
 
+def _extra_path() -> str:
+    dirs = [
+        str(Path.home() / ".local/bin"),
+        "/Applications/Orca.app/Contents/Resources/bin",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    cur = os.environ.get("PATH", "")
+    parts = [d for d in dirs if os.path.isdir(d) and d not in cur.split(":")]
+    return ":".join(parts + ([cur] if cur else []))
+
+
+def resolve_bin(name: str) -> str:
+    if name == "orca" and os.environ.get("ORCA_CLI_COMMAND"):
+        return os.environ["ORCA_CLI_COMMAND"]
+    found = shutil.which(name, path=_extra_path())
+    if found:
+        return found
+    return name
+
+
+def parse_role_spec(role: str) -> dict[str, str]:
+    """Parse Humanize-2-style role spec into harness, agent, model, effort.
+
+    Examples:
+      - codex / codex:gpt-6.3-astra
+      - agy / agy:gemini-4-neon@high -> routed via Orca antigravity
+      - antigravity:gemini-4-neon@high -> routed via Orca antigravity
+      - orca:antigravity:gemini-4-neon@high
+      - orca:codex:gpt-6.3-astra@high
+      - shell:<cmd>
+    """
+    raw = str(role or "").strip()
+    head, sep, rest = raw.partition(":")
+    h = head.strip().lower()
+    if h == "shell":
+        return {"harness": "shell", "agent": "shell", "model": rest.strip(), "effort": ""}
+    if h == "orca":
+        agent, _, m_rest = rest.partition(":")
+        model, _, effort = m_rest.partition("@")
+        return {"harness": "orca", "agent": agent.strip() or "antigravity", "model": model.strip(), "effort": effort.strip()}
+    if h in {"agy", "antigravity"}:
+        # Direct agy CLI fails location/account eligibility outside Orca; route via Orca antigravity by default.
+        model, _, effort = rest.partition("@")
+        return {"harness": "orca", "agent": "antigravity", "model": model.strip(), "effort": effort.strip()}
+    if h == "agy-cli":
+        model, _, effort = rest.partition("@")
+        return {"harness": "agy-cli", "agent": "agy", "model": model.strip(), "effort": effort.strip()}
+    model, _, effort = rest.partition("@")
+    return {"harness": h, "agent": h, "model": model.strip(), "effort": effort.strip()}
+
+
+def discover_harnesses() -> dict[str, Any]:
+    """Discover locally usable agent harnesses (Codex CLI + Orca-managed agents/models)."""
+    env = {**os.environ, "PATH": _extra_path()}
+    codex_bin = shutil.which("codex", path=env["PATH"])
+    orca_bin = resolve_bin("orca")
+    orca_found = bool(shutil.which(orca_bin, path=env["PATH"]) or Path(orca_bin).is_file())
+
+    orca_models: dict[str, list[dict[str, str]]] = {}
+    orca_ready = False
+    if orca_found:
+        try:
+            st = subprocess.run([orca_bin, "status", "--json"], capture_output=True, text=True, timeout=6, env=env)
+            if st.returncode == 0:
+                sd = json.loads(st.stdout or "{}")
+                orca_ready = bool((sd.get("result") or {}).get("runtime", {}).get("reachable"))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        try:
+            mp = subprocess.run([orca_bin, "agent", "models"], capture_output=True, text=True, timeout=8, env=env)
+            if mp.returncode == 0:
+                cur_agent = None
+                for line in mp.stdout.splitlines():
+                    if not line.strip():
+                        continue
+                    if not line.startswith(" "):
+                        cur_agent = line.strip()
+                        orca_models.setdefault(cur_agent, [])
+                    elif cur_agent:
+                        parts = line.strip().split("\t", 1)
+                        orca_models[cur_agent].append({"id": parts[0].strip(), "label": parts[1].strip() if len(parts) > 1 else parts[0].strip()})
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    presets: list[dict[str, str]] = []
+    if orca_ready:
+        for m in orca_models.get("antigravity", []):
+            mid = m["id"]
+            if mid.startswith("gemini-"):
+                presets.append({"role": f"orca:antigravity:{mid}@high", "label": f"Orca Antigravity · {m['label']} (High)"})
+    if codex_bin:
+        presets.append({"role": "codex", "label": "Codex CLI（默认模型）"})
+        for m in orca_models.get("codex", [])[:3]:
+            presets.append({"role": f"codex:{m['id']}", "label": f"Codex CLI · {m['label']}"})
+    if orca_ready:
+        for m in orca_models.get("codex", [])[:2]:
+            presets.append({"role": f"orca:codex:{m['id']}@high", "label": f"Orca Codex · {m['label']} (High)"})
+        for m in orca_models.get("pi", [])[:2]:
+            presets.append({"role": f"orca:pi:{m['id']}", "label": f"Orca Pi · {m['label']}"})
+
+    return {
+        "orca_ready": orca_ready,
+        "codex_ready": bool(codex_bin),
+        "default_builder": "orca:antigravity:gemini-4-neon@high" if orca_ready else "codex",
+        "default_reviewer": "codex" if codex_bin else "orca:antigravity:gemini-4-carbon@high",
+        "default_relay_agents": "codex,orca:antigravity:gemini-4-neon@high" if (codex_bin and orca_ready) else ("codex" if codex_bin else "orca:antigravity:gemini-4-neon@high"),
+        "orca_models": orca_models,
+        "presets": presets,
+    }
+
+
+def _run_orca_role(
+    spec: dict[str, str],
+    prompt_text: str,
+    *,
+    cwd: str,
+    out_dir: Path,
+    timeout_sec: int,
+    stop_event: threading.Event,
+    task_title: str = "curryflow agent turn",
+    keep_open: bool = False,
+    reuse_dispatch: str | None = None,
+    on_log: Any = None,
+) -> dict[str, Any]:
+    """Run one turn through Orca orchestration (used for antigravity/agy and orca:* roles)."""
+    orca_bin = resolve_bin("orca")
+    env = {**os.environ, "PATH": _extra_path()}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    answer_file = out_dir / "answer.md"
+    stream_file = out_dir / "stream.log"
+
+    # Ask the Orca worker to write its final answer to our out-of-tree answer_file before worker_done.
+    orca_prompt = (
+        prompt_text.rstrip()
+        + f"\n\n---\n【控制面回执要求】完成后请把最终中文答复写入仓库外文件 `{answer_file}`（严禁写入目标代码仓库），并调用 `worker_done` 报告结束。\n"
+    )
+    prompt_file = out_dir / "prompt.md"
+    prompt_file.write_text(orca_prompt, encoding="utf-8")
+
+    started = now()
+    dispatch_id: str | None = None
+    try:
+        if reuse_dispatch:
+            cmd = [
+                orca_bin,
+                "orchestration",
+                "send",
+                "--environment",
+                "local",
+                "--to",
+                f"dispatch:{reuse_dispatch}",
+                "--type",
+                "dispatch",
+                "--subject",
+                task_title,
+                "--body-file",
+                str(prompt_file),
+                "--json",
+            ]
+        else:
+            cmd = [
+                orca_bin,
+                "orchestration",
+                "worker-start",
+                "--environment",
+                "local",
+                "--worktree",
+                f"path:{cwd}",
+                "--agent",
+                spec["agent"],
+                "--task-title",
+                task_title,
+                "--spec-file",
+                str(prompt_file),
+                "--json",
+            ]
+            if spec["model"]:
+                cmd += ["--model", spec["model"]]
+                if spec["effort"]:
+                    cmd += ["--effort", spec["effort"]]
+            if keep_open:
+                cmd.append("--keep-open")
+
+        start_proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=90)
+        stream_file.write_text(
+            f"$ {' '.join(shlex.quote(x) for x in cmd)}\n" + (start_proc.stdout or "") + (start_proc.stderr or ""),
+            encoding="utf-8",
+        )
+        if on_log:
+            on_log(f"[orca] launched {spec['agent']} ({spec['model'] or 'default'}) exit={start_proc.returncode}")
+        if start_proc.returncode != 0:
+            err = (start_proc.stderr or start_proc.stdout or f"orca exit {start_proc.returncode}").strip()[-500:]
+            return {"exit_code": start_proc.returncode, "timed_out": False, "cancelled": False, "answer": "", "error": err, "seconds": round(now() - started, 1)}
+        receipt = json.loads(start_proc.stdout or "{}")
+        res_obj = receipt.get("result") or receipt
+        dispatch_id = res_obj.get("dispatchId") or res_obj.get("dispatch_id") or reuse_dispatch
+        if not dispatch_id:
+            return {"exit_code": 1, "timed_out": False, "cancelled": False, "answer": "", "error": "orca did not return dispatchId", "seconds": round(now() - started, 1)}
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return {"exit_code": 127, "timed_out": False, "cancelled": False, "answer": "", "error": f"orca launch failed: {exc}", "seconds": round(now() - started, 1)}
+
+    deadline = started + max(30, int(timeout_sec))
+    timed_out = False
+    cancelled = False
+    final_state = "running"
+
+    while True:
+        if stop_event.is_set():
+            cancelled = True
+            subprocess.run([orca_bin, "orchestration", "worker-stop", "--environment", "local", "--dispatch", dispatch_id, "--json"], env=env, capture_output=True, timeout=30)
+            break
+        if now() >= deadline:
+            timed_out = True
+            subprocess.run([orca_bin, "orchestration", "worker-stop", "--environment", "local", "--dispatch", dispatch_id, "--json"], env=env, capture_output=True, timeout=30)
+            break
+        try:
+            show = subprocess.run(
+                [orca_bin, "orchestration", "worker-show", "--environment", "local", "--dispatch", dispatch_id, "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if show.returncode == 0 and show.stdout.strip():
+                sd = json.loads(show.stdout)
+                r = sd.get("result") or sd
+                stage = str(r.get("stage") or "").lower()
+                st = str(r.get("state") or "").lower()
+                if stage == "settled" or st in {"succeeded", "failed", "cancelled", "stopped", "lost"}:
+                    final_state = st or stage
+                    break
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        time.sleep(3.0)
+
+    answer = ""
+    if answer_file.is_file() and answer_file.stat().st_size > 0:
+        answer = answer_file.read_text(encoding="utf-8", errors="replace")
+    else:
+        try:
+            rd = subprocess.run(
+                [orca_bin, "orchestration", "worker-read", "--environment", "local", "--dispatch", dispatch_id, "--source", "auto", "--limit", "50", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if rd.returncode == 0 and rd.stdout.strip():
+                answer = rd.stdout
+                answer_file.write_text(answer, encoding="utf-8")
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    exit_code = 124 if timed_out else (0 if final_state == "succeeded" else (143 if cancelled else 1))
+    return {
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "cancelled": cancelled,
+        "answer": answer,
+        "dispatch_id": dispatch_id,
+        "seconds": round(now() - started, 1),
+    }
+
+
 def run_agent_role(
     role: str,
     prompt_text: str,
@@ -419,36 +684,54 @@ def run_agent_role(
     out_dir: Path,
     timeout_sec: int,
     stop_event: threading.Event,
+    task_title: str = "curryflow agent turn",
+    keep_open: bool = False,
+    reuse_dispatch: str | None = None,
     on_log: Any = None,
 ) -> dict[str, Any]:
     """Execute one agent turn using a Humanize-2-style harness role spec."""
+    spec = parse_role_spec(role)
+    if spec["harness"] == "orca":
+        return _run_orca_role(
+            spec,
+            prompt_text,
+            cwd=cwd,
+            out_dir=out_dir,
+            timeout_sec=timeout_sec,
+            stop_event=stop_event,
+            task_title=task_title,
+            keep_open=keep_open,
+            reuse_dispatch=reuse_dispatch,
+            on_log=on_log,
+        )
+
     out_dir.mkdir(parents=True, exist_ok=True)
     prompt_file = out_dir / "prompt.md"
     answer_file = out_dir / "answer.md"
     stream_file = out_dir / "stream.log"
     prompt_file.write_text(prompt_text, encoding="utf-8")
 
-    harness, _, model = role.partition(":")
-    harness = harness.strip().lower()
-    model = model.strip()
+    harness = spec["harness"]
+    model = spec["model"]
 
     env = dict(os.environ)
+    env["PATH"] = _extra_path()
     env["CF_PROMPT_FILE"] = str(prompt_file)
     env["CF_OUT_DIR"] = str(out_dir)
 
     stdin_data: str | None = None
     if harness == "codex":
-        cmd = ["codex", "exec", "-s", "workspace-write", "-C", cwd, "-o", str(answer_file)]
+        cmd = [resolve_bin("codex"), "exec", "-s", "workspace-write", "-C", cwd, "-o", str(answer_file)]
         if model:
             cmd += ["--model", model]
         cmd.append("-")
         stdin_data = prompt_text
-    elif harness == "agy":
-        cmd = ["agy", "-p", prompt_text, "--sandbox", "--dangerously-skip-permissions", "--output-format", "text"]
+    elif harness == "agy-cli":
+        cmd = [resolve_bin("agy"), "-p", prompt_text, "--sandbox", "--dangerously-skip-permissions", "--output-format", "text"]
         if model:
             cmd += ["--model", model]
     elif harness == "claude":
-        cmd = ["claude", "-p", prompt_text, "--output-format", "text"]
+        cmd = [resolve_bin("claude"), "-p", prompt_text, "--output-format", "text"]
         if model:
             cmd += ["--model", model]
     elif harness == "shell":
@@ -569,7 +852,7 @@ class AgentFlowRunner:
         external_only = bool(payload.get("external_only", False))
 
         if mode == "relay":
-            raw_agents = payload.get("agents") or ["codex", "agy"]
+            raw_agents = payload.get("agents") or ["codex", "orca:antigravity:gemini-4-neon@high"]
             if isinstance(raw_agents, str):
                 agents = [x.strip() for x in raw_agents.split(",") if x.strip()]
             else:
@@ -578,7 +861,7 @@ class AgentFlowRunner:
                 "mode": "relay",
                 "name": name,
                 "branch": branch,
-                "agents": agents or ["codex", "agy"],
+                "agents": agents or ["codex", "orca:antigravity:gemini-4-neon@high"],
                 "turn_minutes": int(payload.get("turn_minutes") or 20),
                 "max_rounds": int(payload.get("max_rounds") or 10),
                 "stall_limit": int(payload.get("stall_limit") or 3),
@@ -607,7 +890,7 @@ class AgentFlowRunner:
                 "mode": "rlcr",
                 "name": name,
                 "branch": branch,
-                "builder": str(payload.get("builder") or "claude").strip(),
+                "builder": str(payload.get("builder") or "orca:antigravity:gemini-4-neon@high").strip(),
                 "reviewer": str(payload.get("reviewer") or "codex").strip(),
                 "turn_minutes": int(payload.get("turn_minutes") or 30),
                 "max_rounds": int(payload.get("max_rounds") or 12),
@@ -882,6 +1165,8 @@ class AgentFlowRunner:
                     out_dir=rdir,
                     timeout_sec=turn_minutes * 60,
                     stop_event=stop_event,
+                    task_title=f"relay {cfg.get('name') or run_id} 第 {round_no} 轮",
+                    keep_open=False,
                     on_log=ws.append_log,
                 )
                 if res["cancelled"]:
@@ -1009,6 +1294,7 @@ class AgentFlowRunner:
             existing_rounds = self.store.list_rounds(run_id)
             start_round = max((int(r["round_no"]) for r in existing_rounds), default=-1) + 1
             stalled = int((run.get("summary") or {}).get("stalled_streak") or 0)
+            builder_dispatch: str | None = (run.get("summary") or {}).get("builder_dispatch_id")
 
             for round_no in range(start_round, max_rounds):
                 if stop_event.is_set():
@@ -1055,8 +1341,14 @@ class AgentFlowRunner:
                     out_dir=rdir,
                     timeout_sec=turn_minutes * 60,
                     stop_event=stop_event,
+                    task_title=f"rlcr {cfg.get('name') or run_id} 第 {round_no} 轮",
+                    keep_open=True,
+                    reuse_dispatch=builder_dispatch,
                     on_log=ws.append_log,
                 )
+                if b_res.get("dispatch_id"):
+                    builder_dispatch = b_res["dispatch_id"]
+                    self.store.update_run(run_id, merge_summary={"builder_dispatch_id": builder_dispatch})
                 if b_res["cancelled"]:
                     break
 
@@ -1113,6 +1405,8 @@ class AgentFlowRunner:
                     out_dir=rev_dir,
                     timeout_sec=min(turn_minutes * 60, 1200),
                     stop_event=stop_event,
+                    task_title=f"rlcr {cfg.get('name') or run_id} 第 {round_no} 轮评审",
+                    keep_open=False,
                     on_log=ws.append_log,
                 )
                 if r_res["cancelled"]:
