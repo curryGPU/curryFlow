@@ -9,7 +9,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from .agents import AgentFlowRunner, templates_payload
+from .agents import AgentFlowRunner, discover_harnesses, templates_payload
 from .flows import FlowRegistry
 from .machines import MachineInventory
 from .reconcile import FlowReconciler
@@ -319,6 +319,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(200, self.app.overview())
         elif path == "templates":
             self._json(200, templates_payload())
+        elif path == "harnesses":
+            self._json(200, discover_harnesses())
         elif path == "runs":
             limit = min(int(query.get("limit", [100])[0]), 500)
             status = query.get("status", [None])[0]

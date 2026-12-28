@@ -135,6 +135,20 @@ class AgentFlowTests(unittest.TestCase):
         self.assertEqual(cur["summary"]["ac_total"], 2)
         self.assertFalse((repo / "plan.md").exists())
 
+    def test_parse_role_spec_routes_agy_through_orca(self):
+        from cf.agents import parse_role_spec
+
+        self.assertEqual(parse_role_spec("agy"), {"harness": "orca", "agent": "antigravity", "model": "", "effort": ""})
+        self.assertEqual(
+            parse_role_spec("agy:gemini-4-neon@high"),
+            {"harness": "orca", "agent": "antigravity", "model": "gemini-4-neon", "effort": "high"},
+        )
+        self.assertEqual(
+            parse_role_spec("orca:codex:gpt-6.3-astra@high"),
+            {"harness": "orca", "agent": "codex", "model": "gpt-6.3-astra", "effort": "high"},
+        )
+        self.assertEqual(parse_role_spec("codex"), {"harness": "codex", "agent": "codex", "model": "", "effort": ""})
+
     def test_parse_review_verdict(self):
         parsed = parse_review_verdict("AC 已覆盖 3/4 | 被忘掉的 0 | 不成立的推迟 0\nMainline Progress Verdict: STALLED\n")
         self.assertEqual(parsed["verdict"], "STALLED")
