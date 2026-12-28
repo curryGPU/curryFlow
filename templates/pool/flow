@@ -886,19 +886,45 @@ def op_start():
         cpus_spec = compress_cpus(chosen_cpus)
 
         work_root = os.path.expanduser(pool.get("work_root") or "~/curryflow/slots")
+        isolated = bool(REQ.get("isolated"))
+        bare = bool(other) or isolated and not REQ.get("keys")       # neither keys nor token nor proxy
+        suffixes = ("", "-ci", *(f"-{n}" for n in m.get("images") or {}))
         if slot:
             workdir = os.path.expanduser(scfg.get("dir") or os.path.join(work_root, slot))
             if workdir in used_workdirs:
                 die(f"工作目录 {workdir} 正在被其他容器占用", 99)
             slot_label = slot
         else:
-            k = 0
-            while used_workdirs & {os.path.join(work_root, f"w{k}{x}") for x in ("", "-ci", *(f"-{n}" for n in m.get("images") or {}))}:
-                k += 1
-            workdir = os.path.join(work_root, f"w{k}")
-            slot_label = f"w{k}"
-        isolated = bool(REQ.get("isolated"))
-        bare = bool(other) or isolated and not REQ.get("keys")       # neither keys nor token nor proxy
+            # Prefer an idle general-purpose configured slot (skipping reserved/owner slots and
+            # avoiding GPU-bound slots for CPU-only jobs) so incremental .build/ caches are shared
+            # across manual --slot runs and dynamic/queued runs. Prefer a slot with a warm .build/.
+            cands = []
+            for idx, (sname, sc) in enumerate((m.get("slots") or {}).items()):
+                if not isinstance(sc, dict):
+                    continue
+                if sc.get("owner") or str(sc.get("note") or "").startswith("专供"):
+                    continue
+                if sname in used_slots:
+                    continue
+                sdir = os.path.expanduser(sc.get("dir") or os.path.join(work_root, sname))
+                if used_workdirs & {f"{sdir}{x}" for x in suffixes}:
+                    continue
+                has_gpu = bool(sc.get("gpu") or sc.get("gpus"))
+                if not gpu_req and has_gpu:
+                    continue
+                gpu_match = 0 if (gpu_req and has_gpu and str(sc.get("gpu") or "") == str(gpu_req)) else (1 if gpu_req and has_gpu else 2)
+                target_dir = f"{sdir}-ci" if isolated else (f"{sdir}-{other}" if other else sdir)
+                warm = 0 if os.path.isdir(os.path.join(target_dir, project, ".build")) else 1
+                cands.append((gpu_match if gpu_req else 0, warm, idx, sname, sdir))
+            if cands:
+                cands.sort()
+                _, _, _, slot_label, workdir = cands[0]
+            else:
+                k = 0
+                while used_workdirs & {os.path.join(work_root, f"w{k}{x}") for x in suffixes}:
+                    k += 1
+                workdir = os.path.join(work_root, f"w{k}")
+                slot_label = f"w{k}"
         if isolated:
             workdir += "-ci"
         elif other:
