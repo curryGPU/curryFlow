@@ -322,7 +322,7 @@ def active_reservations():
                 pass
     return out
 
-CF_LABELS = ("id", "machine", "slot", "project", "commit", "who", "cmd", "start", "timeout", "cpus", "mem", "gpu", "workdir", "image", "certain", "over")
+CF_LABELS = ("id", "machine", "slot", "project", "commit", "branch", "who", "cmd", "start", "timeout", "cpus", "mem", "gpu", "workdir", "image", "certain", "over")
 
 def ps_cf(*filters, everything=False, whole=False):
     """Our containers as `docker ps` tells them, in the shape of `docker inspect`. All that flow needs stands in the labels, and ps
@@ -991,7 +991,7 @@ def op_start():
 
         meta = {
             "id": rid, "machine": REQ["machine"], "slot": slot_label, "project": project,
-            "commit": sha, "cmd": cmd_str, "who": REQ["who"], "start": start_ts,
+            "commit": sha, "branch": REQ.get("branch") or "", "cmd": cmd_str, "who": REQ["who"], "start": start_ts,
             "timeout": timeout_s, "cpus": cpus_spec, "threads": len(chosen_cpus),
             "mem": fmt_gib(req_mem), "mem_bytes": req_mem, "gpu": gpu_req, "workdir": workdir, "image": other,
         }
@@ -1035,6 +1035,7 @@ def op_start():
             "--label", f"cf.slot={slot_label}",
             "--label", f"cf.project={project}",
             "--label", f"cf.commit={sha}",
+            "--label", f"cf.branch={REQ.get('branch') or ''}",
             "--label", f"cf.who={REQ['who']}",
             "--label", f"cf.cmd={clean_cmd_label}",
             "--label", f"cf.start={start_ts}",
@@ -1124,6 +1125,7 @@ def summarize_container(c, tail_n=40):
         "gpu": lb.get("cf.gpu") or meta.get("gpu") or "",
         "project": meta.get("project") or lb.get("cf.project") or "?",
         "commit": meta.get("commit") or lb.get("cf.commit") or "",
+        "branch": meta.get("branch") or lb.get("cf.branch") or "",
         "cmd": meta.get("cmd") or lb.get("cf.cmd") or "",
         "who": meta.get("who") or lb.get("cf.who") or "",
         "start": start,
@@ -1469,7 +1471,7 @@ def job_summarize(jdir, tail_n=40):
         "id": meta.get("id"), "machine": meta.get("machine") or REQ.get("machine"),
         "slot": meta.get("slot", "c0"), "cpus": meta.get("cpus", "0-7"),
         "threads": meta.get("threads", 8), "mem": meta.get("mem", "48GiB"), "gpu": "",
-        "project": meta.get("project", "?"), "commit": meta.get("commit", ""),
+        "project": meta.get("project", "?"), "commit": meta.get("commit", ""), "branch": meta.get("branch", ""),
         "cmd": meta.get("cmd", ""), "who": meta.get("who", ""),
         "start": meta.get("start", 0), "log": log_p,
         "last": next((x for x in reversed(lines) if x.strip()), ""),
@@ -1559,7 +1561,7 @@ def colab_op_start():
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                start_new_session=True)
         meta = {"id": rid, "pgid": sup.pid, "machine": REQ["machine"], "slot": "c0", "project": project,
-                "commit": sha, "cmd": cmd_str, "who": REQ["who"], "start": start_ts, "timeout": timeout_s,
+                "commit": sha, "branch": REQ.get("branch") or "", "cmd": cmd_str, "who": REQ["who"], "start": start_ts, "timeout": timeout_s,
                 "cpus": cpus_spec, "threads": threads_n, "mem": mem_s}
         jdump(os.path.join(jdir, "meta.json"), meta, mode=0o600)
     print(json.dumps({"id": rid, "slot": "c0", "cpus": cpus_spec, "threads": threads_n, "mem": mem_s, "gpu": ""}))
@@ -1728,12 +1730,13 @@ def resolve(a, repo):
     here = os.getcwd()
     if a.here:
         sha = git("rev-parse", "--verify", "HEAD^{commit}", cwd=here)
+        br = subprocess.run(["git", "symbolic-ref", "--short", "-q", "HEAD"], cwd=here, capture_output=True, text=True).stdout.strip()
         if git("--no-optional-locks", "status", "--porcelain", "--untracked-files=no", cwd=here):
             note("工作区有没提交的改动，作业跑的是 HEAD，不带这些改动")
-        return sha, True
+        return sha, True, br
     rev = a.commit or "main"
     if SHA.fullmatch(rev):
-        return rev, False
+        return rev, False, ""
     said = []
     for way in (repo, re.sub(r"^git@github\.com:", "https://github.com/", repo)) * 2:      # now ssh fails, now https
         try:
@@ -1752,11 +1755,11 @@ def resolve(a, repo):
     refs = {ref: sha for sha, ref in (line.split("\t") for line in out.splitlines() if "\t" in line)}
     for name in (f"refs/heads/{rev}", f"refs/tags/{rev}^{{}}", f"refs/tags/{rev}", rev):
         if name in refs:
-            return refs[name], False
+            return refs[name], False, rev
     r = subprocess.run(["git", "rev-parse", "--verify", "-q", rev + "^{commit}"],
                        cwd=here, capture_output=True, text=True)
     if r.returncode == 0:
-        return r.stdout.strip(), True
+        return r.stdout.strip(), True, rev
     die(f"{repo} 上没有 {rev}，当前目录的仓库也解析不了它")
 
 
@@ -1949,10 +1952,10 @@ def run_queued(a):
     threads, mem = a.threads or 16, a.mem or "32GiB"
     if not (a.threads and a.mem) and not a.slot:
         note(f"没写 --threads 或 --mem，按 {threads} 线程、{mem} 排队")
-    sha, mine = resolve(a, project["repo"])
+    sha, mine, br = resolve(a, project["repo"])
     now = time.time()
     t = {"id": f"q:{time.strftime('%m%d-%H%M%S')}-{os.urandom(2).hex()}", "at": now, "first": a.first or "", "machine": a.machine, "os": a.os,
-         "trusted": a.trusted, "certain": a.certain, "keep": a.keep, "not": a.not_, "threads": threads, "mem": mem, "timeout": a.timeout, "project": a.project, "commit": sha, "local": mine, "cwd": os.getcwd(),
+         "trusted": a.trusted, "certain": a.certain, "keep": a.keep, "not": a.not_, "threads": threads, "mem": mem, "timeout": a.timeout, "project": a.project, "commit": sha, "branch": br, "local": mine, "cwd": os.getcwd(),
          "needs": a.needs or [], "options": [x for k in ("slot", "cpus", "gpu", "image", "platform") if getattr(a, k) for x in ("--" + k, str(getattr(a, k)))] +
          [x for x, on in (("--isolated", a.isolated), ("--keys", a.keys), ("--builds", a.builds), ("--clean", a.clean)) if on] + ["--timeout", str(a.timeout)],
          "command": a.command, "who": who(), "state": "waiting", "runs": [], "note": ""}
@@ -2016,7 +2019,7 @@ def place(t, machine):
     if t["needs"]:
         subprocess.run([sys.executable, os.path.join(ROOT, "prefix"), "--take", *t["needs"], "--machine", machine], capture_output=True, timeout=1800)
     r = subprocess.run([sys.executable, os.path.realpath(__file__), "run", "--machine", machine, *([] if "--cpus" in t["options"] else ["--threads", str(t["threads"])]), "--mem", t["mem"],
-                        "--project", t["project"], "--commit", t["commit"], *(["--local-commit"] if t["local"] else []), *(["--certain"] if t.get("certain") else []), "--ticket", t["id"], *t["options"], "--no-wait", "--", *t["command"]],
+                        "--project", t["project"], "--commit", t["commit"], *(["--branch-label", t["branch"]] if t.get("branch") else []), *(["--local-commit"] if t["local"] else []), *(["--certain"] if t.get("certain") else []), "--ticket", t["id"], *t["options"], "--no-wait", "--", *t["command"]],
                        capture_output=True, text=True, cwd=t["cwd"] if os.path.isdir(t["cwd"]) else "/", env={**os.environ, "CF_WHO": t["who"]}, timeout=1200)
     out = r.stdout.strip().splitlines()
     if r.returncode == 0 and out and out[-1].startswith(machine + ":"):
@@ -2218,7 +2221,12 @@ def cmd_run(a):
         die("--isolated 的作业只能用机器池的镜像")
     if not 0 < a.timeout <= TIMEOUT_MAX:
         die(f"--timeout 要在 1 到 {TIMEOUT_MAX} 秒之间")
-    sha, mine = (a.commit, True) if a.local_commit else resolve(a, project["repo"])
+    if a.local_commit:
+        sha, mine, br = a.commit, True, (a.branch_label or "")
+    else:
+        sha, mine, br = resolve(a, project["repo"])
+        if a.branch_label:
+            br = a.branch_label
     ensure_ephemeral(a.machine)
     if mine:
         push(a.machine, a.project, sha)
@@ -2227,6 +2235,7 @@ def cmd_run(a):
     req = {
         "op": "start",
         "mconf": m,
+        "branch": br,
         "slot": a.slot,
         "threads": a.threads,
         "cpus": a.cpus,
@@ -2398,6 +2407,7 @@ def main():
     r.add_argument("--os", choices=("linux", "mac", "any"), default="linux", help="不点名时去哪种机器")
     r.add_argument("--needs", action="append", metavar="KEY", help="作业要用的编好的东西（prefix 列的目录名，如 toolkit-...），开始前拷过去，在 $CF_DEPS_CACHE/ci/build 下")
     r.add_argument("--local-commit", action="store_true", help=argparse.SUPPRESS)
+    r.add_argument("--branch-label", default="", help=argparse.SUPPRESS)
     r.add_argument("--ticket", help=argparse.SUPPRESS)
     r.add_argument("--slot", help="预设槽位名；省略时按 --threads/--mem 从机器授权核池动态切核")
     cg = r.add_mutually_exclusive_group()
