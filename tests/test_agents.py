@@ -239,6 +239,46 @@ class AgentFlowTests(unittest.TestCase):
         self.assertEqual(node["gpu_stats"][0]["util"], 42)
         self.assertEqual(node["disks"][0]["used_pct"], 80.0)
 
+    def test_remote_agent_host_and_decoupled_acceptance_machine(self):
+        from cf.machines import is_local_host, remote_cd_expr
+
+        self.assertTrue(is_local_host(""))
+        self.assertTrue(is_local_host("local"))
+        self.assertFalse(is_local_host("remote-agent-box"))
+        self.assertEqual(remote_cd_expr("~/code/proj"), '"$HOME"/code/proj')
+
+        store = Store(Path(self.tmp.name) / "remote.db")
+        try:
+            runner = AgentFlowRunner(store)
+            run = runner.create_agent_run(
+                {
+                    "kind": "relay",
+                    "name": "cross-machine-relay",
+                    "project": "toolkit",
+                    "host": "remote-agent-box",
+                    "cwd": "~/code/curryGPU/toolkit",
+                    "agents": "codex,orca:antigravity:gemini-4-neon@high",
+                    "accept_cmd": "./ci/accept --stage fast",
+                    "accept_executor": "flow",
+                    "accept_machine": "compute-box",
+                    "accept_slot": "s0",
+                    "accept_threads": 16,
+                    "accept_mem": "32GiB",
+                    "start": False,
+                }
+            )
+            # Remote cwd must NOT be resolved against daemon's local filesystem.
+            self.assertEqual(run["cwd"], "~/code/curryGPU/toolkit")
+            self.assertEqual(run["config"]["host"], "remote-agent-box")
+            self.assertEqual(run["config"]["accept_machine"], "compute-box")
+            self.assertEqual(run["config"]["accept_slot"], "s0")
+            self.assertEqual(run["config"]["accept_threads"], 16)
+            self.assertEqual(run["config"]["accept_mem"], "32GiB")
+            self.assertEqual(run["summary"]["host"], "remote-agent-box")
+            self.assertEqual(run["summary"]["accept_machine"], "compute-box")
+        finally:
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .machines import detect_local_machine, is_local_host, remote_cd_expr, ssh_base
 from .store import Store, now
 
 
@@ -197,17 +198,31 @@ class RunWorkspace:
         return sorted(str(p.relative_to(self.dir)) for p in self.dir.rglob("*") if p.is_file())
 
 
-def _git(cwd: str, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+def _git(cwd: str, *args: str, host: str | None = None, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    if host and not is_local_host(host):
+        remote_cmd = f"cd {remote_cd_expr(cwd)} && git " + " ".join(shlex.quote(a) for a in args)
+        return subprocess.run([*ssh_base(host), remote_cmd], capture_output=True, text=True, timeout=timeout)
     return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=timeout)
 
 
-def sanitize_git_worktree(cwd: str, quarantine_dir: Path) -> list[str]:
+def _resolve_remote_abs_cwd(host: str, cwd: str) -> str:
+    try:
+        p = subprocess.run([*ssh_base(host), f"cd {remote_cd_expr(cwd)} && pwd"], capture_output=True, text=True, timeout=15)
+        if p.returncode == 0 and p.stdout.strip():
+            return p.stdout.strip().splitlines()[-1]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return cwd
+
+
+def sanitize_git_worktree(cwd: str, quarantine_dir: Path, *, host: str | None = None) -> list[str]:
     """Ensure no untracked TASK.md/plan.md/tracker.md/.relay/.rlcr leaks into git commits."""
-    p = _git(cwd, "status", "--porcelain", "-uall")
+    p = _git(cwd, "status", "--porcelain", "-uall", host=host)
     if p.returncode != 0:
         return []
     removed: list[str] = []
-    root = Path(cwd).resolve()
+    remote = bool(host and not is_local_host(host))
+    root = None if remote else Path(cwd).resolve()
     for line in p.stdout.splitlines():
         if not line.startswith("?? "):
             continue
@@ -216,15 +231,28 @@ def sanitize_git_worktree(cwd: str, quarantine_dir: Path) -> list[str]:
         if not parts:
             continue
         if parts[0] in FORBIDDEN_REPO_NAMES or Path(rel).name in FORBIDDEN_REPO_NAMES:
-            src = root / rel
-            if src.exists():
-                quarantine_dir.mkdir(parents=True, exist_ok=True)
-                dst = quarantine_dir / f"{int(time.time())}-{rel.replace('/', '_')}"
+            if remote and host:
+                safe = f"{int(time.time())}-{rel.replace('/', '_')}"
+                mv_cmd = (
+                    f"cd {remote_cd_expr(cwd)} && mkdir -p /tmp/cf-quarantine && "
+                    f"mv -- {shlex.quote(rel)} {shlex.quote('/tmp/cf-quarantine/' + safe)}"
+                )
                 try:
-                    shutil.move(str(src), str(dst))
-                    removed.append(rel)
-                except OSError:
+                    mp = subprocess.run([*ssh_base(host), mv_cmd], capture_output=True, text=True, timeout=15)
+                    if mp.returncode == 0:
+                        removed.append(rel)
+                except (OSError, subprocess.SubprocessError):
                     pass
+            elif root is not None:
+                src = root / rel
+                if src.exists():
+                    quarantine_dir.mkdir(parents=True, exist_ok=True)
+                    dst = quarantine_dir / f"{int(time.time())}-{rel.replace('/', '_')}"
+                    try:
+                        shutil.move(str(src), str(dst))
+                        removed.append(rel)
+                    except OSError:
+                        pass
     return removed
 
 
@@ -463,14 +491,22 @@ def parse_role_spec(role: str) -> dict[str, str]:
     return {"harness": h, "agent": h, "model": model.strip(), "effort": effort.strip()}
 
 
-def discover_harnesses() -> dict[str, Any]:
-    """Discover locally usable agent harnesses (Codex CLI + Orca-managed agents/models)."""
+_HARNESS_CACHE: tuple[float, dict[str, Any]] | None = None
+
+
+def discover_harnesses(*, ttl: float = 30.0) -> dict[str, Any]:
+    """Discover usable agent harnesses (Codex CLI + Orca-managed local & paired remote environments)."""
+    global _HARNESS_CACHE
+    if _HARNESS_CACHE and now() - _HARNESS_CACHE[0] < ttl:
+        return _HARNESS_CACHE[1]
+
     env = {**os.environ, "PATH": _extra_path()}
     codex_bin = shutil.which("codex", path=env["PATH"])
     orca_bin = resolve_bin("orca")
     orca_found = bool(shutil.which(orca_bin, path=env["PATH"]) or Path(orca_bin).is_file())
 
     orca_models: dict[str, list[dict[str, str]]] = {}
+    orca_environments: list[dict[str, str]] = []
     orca_ready = False
     if orca_found:
         try:
@@ -495,6 +531,47 @@ def discover_harnesses() -> dict[str, Any]:
                         orca_models[cur_agent].append({"id": parts[0].strip(), "label": parts[1].strip() if len(parts) > 1 else parts[0].strip()})
         except (OSError, subprocess.SubprocessError):
             pass
+        try:
+            hp = subprocess.run([orca_bin, "host", "list", "--json"], capture_output=True, text=True, timeout=6, env=env)
+            if hp.returncode == 0 and hp.stdout.strip():
+                hd = json.loads(hp.stdout)
+                for h in (hd.get("result") or {}).get("hosts") or []:
+                    if h.get("kind") == "environment" and h.get("name"):
+                        orca_environments.append(
+                            {
+                                "name": str(h["name"]),
+                                "id": str(h.get("id") or ""),
+                                "platform": str(h.get("platform") or ""),
+                            }
+                        )
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+
+    local_machine = detect_local_machine()
+    agent_hosts: list[dict[str, Any]] = [
+        {
+            "name": local_machine,
+            "is_local": True,
+            "orca_paired": orca_ready,
+            "codex": bool(codex_bin),
+            "label": f"{local_machine}（控制面宿主机 · Orca + Codex）" if orca_ready else f"{local_machine}（控制面宿主机）",
+        }
+    ]
+    seen_hosts = {local_machine.lower()}
+    for oe in orca_environments:
+        n = oe["name"]
+        if n.lower() not in seen_hosts:
+            seen_hosts.add(n.lower())
+            agent_hosts.append(
+                {
+                    "name": n,
+                    "is_local": False,
+                    "orca_paired": True,
+                    "codex": True,
+                    "platform": oe.get("platform") or "",
+                    "label": f"{n}（Orca 已配对 + SSH · 可直接跑 Agent）",
+                }
+            )
 
     presets: list[dict[str, str]] = []
     if orca_ready:
@@ -512,15 +589,20 @@ def discover_harnesses() -> dict[str, Any]:
         for m in orca_models.get("pi", [])[:2]:
             presets.append({"role": f"orca:pi:{m['id']}", "label": f"Orca Pi · {m['label']}"})
 
-    return {
+    result = {
+        "local_machine": local_machine,
         "orca_ready": orca_ready,
         "codex_ready": bool(codex_bin),
+        "orca_environments": orca_environments,
+        "agent_hosts": agent_hosts,
         "default_builder": "orca:antigravity:gemini-4-neon@high" if orca_ready else "codex",
         "default_reviewer": "codex" if codex_bin else "orca:antigravity:gemini-4-carbon@high",
         "default_relay_agents": "codex,orca:antigravity:gemini-4-neon@high" if (codex_bin and orca_ready) else ("codex" if codex_bin else "orca:antigravity:gemini-4-neon@high"),
         "orca_models": orca_models,
         "presets": presets,
     }
+    _HARNESS_CACHE = (now(), result)
+    return result
 
 
 def _run_orca_role(
@@ -531,22 +613,27 @@ def _run_orca_role(
     out_dir: Path,
     timeout_sec: int,
     stop_event: threading.Event,
+    host: str | None = None,
     task_title: str = "curryflow agent turn",
     keep_open: bool = False,
     reuse_dispatch: str | None = None,
     on_log: Any = None,
 ) -> dict[str, Any]:
-    """Run one turn through Orca orchestration (used for antigravity/agy and orca:* roles)."""
+    """Run one turn through Orca orchestration (local or paired remote server via --on)."""
     orca_bin = resolve_bin("orca")
     env = {**os.environ, "PATH": _extra_path()}
     out_dir.mkdir(parents=True, exist_ok=True)
     answer_file = out_dir / "answer.md"
     stream_file = out_dir / "stream.log"
 
-    # Ask the Orca worker to write its final answer to our out-of-tree answer_file before worker_done.
+    remote = bool(host and not is_local_host(host))
+    remote_answer = f"/tmp/cf-orca-ans-{os.getpid()}-{int(time.time() * 1000)}.md" if remote else None
+    target_cwd = _resolve_remote_abs_cwd(host, cwd) if (remote and host) else cwd
+    receipt_path = remote_answer if remote else str(answer_file)
+
     orca_prompt = (
         prompt_text.rstrip()
-        + f"\n\n---\n【控制面回执要求】完成后请把最终中文答复写入仓库外文件 `{answer_file}`（严禁写入目标代码仓库），并调用 `worker_done` 报告结束。\n"
+        + f"\n\n---\n【控制面回执要求】完成后请把最终中文答复写入仓库外文件 `{receipt_path}`（严禁写入目标代码仓库），并在最终回复中给出完整中文结论，随后调用 `worker_done` 报告结束。\n"
     )
     prompt_file = out_dir / "prompt.md"
     prompt_file.write_text(orca_prompt, encoding="utf-8")
@@ -578,8 +665,12 @@ def _run_orca_role(
                 "worker-start",
                 "--environment",
                 "local",
+            ]
+            if remote and host:
+                cmd += ["--on", host]
+            cmd += [
                 "--worktree",
-                f"path:{cwd}",
+                f"path:{target_cwd}",
                 "--agent",
                 spec["agent"],
                 "--task-title",
@@ -595,7 +686,7 @@ def _run_orca_role(
             if keep_open:
                 cmd.append("--keep-open")
 
-        start_proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=90)
+        start_proc = subprocess.run(cmd, cwd=None if remote else cwd, env=env, capture_output=True, text=True, timeout=90)
         stream_file.write_text(
             f"$ {' '.join(shlex.quote(x) for x in cmd)}\n" + (start_proc.stdout or "") + (start_proc.stderr or ""),
             encoding="utf-8",
@@ -648,9 +739,22 @@ def _run_orca_role(
         time.sleep(3.0)
 
     answer = ""
-    if answer_file.is_file() and answer_file.stat().st_size > 0:
+    if remote and host and remote_answer:
+        try:
+            rf = subprocess.run(
+                [*ssh_base(host), f"if [ -s {shlex.quote(remote_answer)} ]; then cat {shlex.quote(remote_answer)}; rm -f {shlex.quote(remote_answer)}; fi"],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if rf.returncode == 0 and rf.stdout.strip():
+                answer = rf.stdout
+                answer_file.write_text(answer, encoding="utf-8")
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if not answer and answer_file.is_file() and answer_file.stat().st_size > 0:
         answer = answer_file.read_text(encoding="utf-8", errors="replace")
-    else:
+    if not answer:
         try:
             rd = subprocess.run(
                 [orca_bin, "orchestration", "worker-read", "--environment", "local", "--dispatch", dispatch_id, "--source", "auto", "--limit", "50", "--json"],
@@ -684,12 +788,13 @@ def run_agent_role(
     out_dir: Path,
     timeout_sec: int,
     stop_event: threading.Event,
+    host: str | None = None,
     task_title: str = "curryflow agent turn",
     keep_open: bool = False,
     reuse_dispatch: str | None = None,
     on_log: Any = None,
 ) -> dict[str, Any]:
-    """Execute one agent turn using a Humanize-2-style harness role spec."""
+    """Execute one agent turn using a Humanize-2-style harness role spec (local or remote SSH/Orca host)."""
     spec = parse_role_spec(role)
     if spec["harness"] == "orca":
         return _run_orca_role(
@@ -699,6 +804,7 @@ def run_agent_role(
             out_dir=out_dir,
             timeout_sec=timeout_sec,
             stop_event=stop_event,
+            host=host,
             task_title=task_title,
             keep_open=keep_open,
             reuse_dispatch=reuse_dispatch,
@@ -713,6 +819,8 @@ def run_agent_role(
 
     harness = spec["harness"]
     model = spec["model"]
+    remote = bool(host and not is_local_host(host))
+    remote_ans = f"/tmp/cf-ans-{os.getpid()}-{int(time.time() * 1000)}.md" if remote else None
 
     env = dict(os.environ)
     env["PATH"] = _extra_path()
@@ -720,26 +828,48 @@ def run_agent_role(
     env["CF_OUT_DIR"] = str(out_dir)
 
     stdin_data: str | None = None
-    if harness == "codex":
-        cmd = [resolve_bin("codex"), "exec", "-s", "workspace-write", "-C", cwd, "-o", str(answer_file)]
-        if model:
-            cmd += ["--model", model]
-        cmd.append("-")
-        stdin_data = prompt_text
-    elif harness == "agy-cli":
-        cmd = [resolve_bin("agy"), "-p", prompt_text, "--sandbox", "--dangerously-skip-permissions", "--output-format", "text"]
-        if model:
-            cmd += ["--model", model]
-    elif harness == "claude":
-        cmd = [resolve_bin("claude"), "-p", prompt_text, "--output-format", "text"]
-        if model:
-            cmd += ["--model", model]
-    elif harness == "shell":
-        if not model:
-            raise ValueError("shell harness requires shell:<command>")
-        cmd = ["/bin/sh", "-lc", model]
+    if remote and host:
+        if harness == "codex":
+            mflag = f" --model {shlex.quote(model)}" if model else ""
+            rcmd = f"cd {remote_cd_expr(cwd)} && codex exec -s workspace-write -C . -o {shlex.quote(remote_ans or '')}{mflag} -"
+            cmd = [*ssh_base(host), rcmd]
+            stdin_data = prompt_text
+        elif harness == "agy-cli":
+            mflag = f" --model {shlex.quote(model)}" if model else ""
+            rcmd = f"cd {remote_cd_expr(cwd)} && agy -p {shlex.quote(prompt_text)} --sandbox --dangerously-skip-permissions --output-format text{mflag}"
+            cmd = [*ssh_base(host), rcmd]
+        elif harness == "claude":
+            mflag = f" --model {shlex.quote(model)}" if model else ""
+            rcmd = f"cd {remote_cd_expr(cwd)} && claude -p {shlex.quote(prompt_text)} --output-format text{mflag}"
+            cmd = [*ssh_base(host), rcmd]
+        elif harness == "shell":
+            if not model:
+                raise ValueError("shell harness requires shell:<command>")
+            rcmd = f"cd {remote_cd_expr(cwd)} && {model}"
+            cmd = [*ssh_base(host), rcmd]
+        else:
+            raise ValueError(f"unsupported agent harness: {role}")
     else:
-        raise ValueError(f"unsupported agent harness: {role}")
+        if harness == "codex":
+            cmd = [resolve_bin("codex"), "exec", "-s", "workspace-write", "-C", cwd, "-o", str(answer_file)]
+            if model:
+                cmd += ["--model", model]
+            cmd.append("-")
+            stdin_data = prompt_text
+        elif harness == "agy-cli":
+            cmd = [resolve_bin("agy"), "-p", prompt_text, "--sandbox", "--dangerously-skip-permissions", "--output-format", "text"]
+            if model:
+                cmd += ["--model", model]
+        elif harness == "claude":
+            cmd = [resolve_bin("claude"), "-p", prompt_text, "--output-format", "text"]
+            if model:
+                cmd += ["--model", model]
+        elif harness == "shell":
+            if not model:
+                raise ValueError("shell harness requires shell:<command>")
+            cmd = ["/bin/sh", "-lc", model]
+        else:
+            raise ValueError(f"unsupported agent harness: {role}")
 
     started = now()
     timed_out = False
@@ -747,7 +877,7 @@ def run_agent_role(
     try:
         proc = subprocess.Popen(
             cmd,
-            cwd=cwd,
+            cwd=None if remote else cwd,
             env=env,
             stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -812,6 +942,19 @@ def run_agent_role(
     code = proc.wait()
     watcher.join(timeout=2)
 
+    if remote and host and remote_ans:
+        try:
+            rf = subprocess.run(
+                [*ssh_base(host), f"if [ -s {shlex.quote(remote_ans)} ]; then cat {shlex.quote(remote_ans)}; rm -f {shlex.quote(remote_ans)}; fi"],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if rf.returncode == 0 and rf.stdout.strip():
+                answer_file.write_text(rf.stdout, encoding="utf-8")
+        except (OSError, subprocess.SubprocessError):
+            pass
+
     if answer_file.is_file() and answer_file.stat().st_size > 0:
         answer = answer_file.read_text(encoding="utf-8", errors="replace")
     else:
@@ -844,12 +987,20 @@ class AgentFlowRunner:
         mode = str(payload.get("kind") or payload.get("flow") or "").strip().lower()
         if mode not in {"rlcr", "relay"}:
             raise ValueError("kind/flow must be rlcr or relay")
-        cwd = str(Path(payload.get("cwd") or os.getcwd()).expanduser().resolve())
-        project = str(payload.get("project") or Path(cwd).name)
+        host = str(payload.get("host") or payload.get("agent_host") or "").strip()
+        remote = bool(host and not is_local_host(host))
+        raw_cwd = str(payload.get("cwd") or ("." if not remote else "")).strip()
+        if remote and not raw_cwd:
+            raise ValueError("remote host requires an explicit repository path (--cwd)")
+        cwd = raw_cwd if remote else str(Path(raw_cwd or os.getcwd()).expanduser().resolve())
+        host_label = host or detect_local_machine()
+        project = str(payload.get("project") or Path(cwd.rstrip("/")).name)
         name = str(payload.get("name") or payload.get("task") or f"{mode}-{project}").strip()
         branch = str(payload.get("branch") or f"{mode}/{re.sub(r'[^a-zA-Z0-9._-]+', '-', name).strip('-') or 'task'}")
         spec_text = str(payload.get("spec") or (RLCR_SPEC_TEMPLATE if mode == "rlcr" else RELAY_SPEC_TEMPLATE))
         external_only = bool(payload.get("external_only", False))
+        accept_threads = int(payload["accept_threads"]) if payload.get("accept_threads") not in (None, "") else None
+        accept_mem = str(payload.get("accept_mem") or "").strip()
 
         if mode == "relay":
             raw_agents = payload.get("agents") or ["codex", "orca:antigravity:gemini-4-neon@high"]
@@ -860,6 +1011,7 @@ class AgentFlowRunner:
             config = {
                 "mode": "relay",
                 "name": name,
+                "host": host_label,
                 "branch": branch,
                 "agents": agents or ["codex", "orca:antigravity:gemini-4-neon@high"],
                 "turn_minutes": int(payload.get("turn_minutes") or 20),
@@ -869,11 +1021,17 @@ class AgentFlowRunner:
                 "accept_executor": str(payload.get("accept_executor") or "local"),
                 "accept_machine": str(payload.get("accept_machine") or "").strip(),
                 "accept_slot": str(payload.get("accept_slot") or "").strip(),
+                "accept_threads": accept_threads,
+                "accept_mem": accept_mem,
                 "external_only": external_only,
             }
             summary = {
                 "name": name,
+                "host": host_label,
                 "branch": branch,
+                "accept_executor": config["accept_executor"],
+                "accept_machine": config["accept_machine"] or None,
+                "accept_slot": config["accept_slot"] or None,
                 "phase": "queued" if not external_only else "active",
                 "current_round": 0,
                 "max_rounds": config["max_rounds"],
@@ -883,12 +1041,13 @@ class AgentFlowRunner:
                 "reverted_count": 0,
                 "stalled_streak": 0,
                 "stall_limit": config["stall_limit"],
-                "headline": "准备就绪（任务定义保存在仓库外）",
+                "headline": f"准备就绪（Agent@{host_label} · 任务定义保存在仓库外）",
             }
         else:
             config = {
                 "mode": "rlcr",
                 "name": name,
+                "host": host_label,
                 "branch": branch,
                 "builder": str(payload.get("builder") or "orca:antigravity:gemini-4-neon@high").strip(),
                 "reviewer": str(payload.get("reviewer") or "codex").strip(),
@@ -900,11 +1059,17 @@ class AgentFlowRunner:
                 "accept_executor": str(payload.get("accept_executor") or "local"),
                 "accept_machine": str(payload.get("accept_machine") or "").strip(),
                 "accept_slot": str(payload.get("accept_slot") or "").strip(),
+                "accept_threads": accept_threads,
+                "accept_mem": accept_mem,
                 "external_only": external_only,
             }
             summary = {
                 "name": name,
+                "host": host_label,
                 "branch": branch,
+                "accept_executor": config["accept_executor"],
+                "accept_machine": config["accept_machine"] or None,
+                "accept_slot": config["accept_slot"] or None,
                 "phase": "queued" if not external_only else "active",
                 "current_round": 0,
                 "max_rounds": config["max_rounds"],
@@ -916,7 +1081,7 @@ class AgentFlowRunner:
                 "stall_limit": config["stall_limit"],
                 "ac_done": None,
                 "ac_total": None,
-                "headline": "准备就绪（计划保存在仓库外）",
+                "headline": f"准备就绪（Agent@{host_label} · 计划保存在仓库外）",
             }
 
         run_id = self.store.create_run(
@@ -1072,43 +1237,62 @@ class AgentFlowRunner:
             out_file.write_text(text, encoding="utf-8")
             return True, text
         executor = cfg.get("accept_executor") or "local"
+        host = str(cfg.get("host") or "").strip()
+        remote = bool(host and not is_local_host(host))
         cwd = run["cwd"]
-        ws.append_log(f"[accept] executor={executor} cmd={cmd}")
+        target_note = cfg.get("accept_machine") or ("auto-pool" if executor == "flow" else (host or "local"))
+        ws.append_log(f"[accept] agent_host={host or 'local'} executor={executor} target={target_note} cmd={cmd}")
         if executor == "flow":
-            flow = os.environ.get("CF_FLOW_BIN") or str(Path.home() / "curryflow/machines/flow")
-            argv = [flow, "run", "--project", run.get("project") or Path(cwd).name, "--here"]
+            flow_args = ["run", "--project", run.get("project") or Path(cwd.rstrip("/")).name, "--here"]
             if cfg.get("accept_machine"):
-                argv += ["--machine", cfg["accept_machine"]]
+                flow_args += ["--machine", str(cfg["accept_machine"])]
             if cfg.get("accept_slot"):
-                argv += ["--slot", cfg["accept_slot"]]
-            argv += ["--", *shlex.split(cmd)]
+                flow_args += ["--slot", str(cfg["accept_slot"])]
+            if cfg.get("accept_threads"):
+                flow_args += ["--threads", str(cfg["accept_threads"])]
+            if cfg.get("accept_mem"):
+                flow_args += ["--mem", str(cfg["accept_mem"])]
+            flow_args += ["--", *shlex.split(cmd)]
+            if remote:
+                remote_cmd = f'cd {remote_cd_expr(cwd)} && "$HOME/curryflow/machines/flow" ' + " ".join(shlex.quote(a) for a in flow_args)
+                argv = [*ssh_base(host), remote_cmd]
+                run_cwd = None
+            else:
+                flow = os.environ.get("CF_FLOW_BIN") or str(Path.home() / "curryflow/machines/flow")
+                argv = [flow, *flow_args]
+                run_cwd = cwd
         else:
-            argv = ["/bin/sh", "-lc", cmd]
+            if remote:
+                argv = [*ssh_base(host), f"cd {remote_cd_expr(cwd)} && {cmd}"]
+                run_cwd = None
+            else:
+                argv = ["/bin/sh", "-lc", cmd]
+                run_cwd = cwd
         try:
-            p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=3600)
+            p = subprocess.run(argv, cwd=run_cwd, capture_output=True, text=True, timeout=3600)
             output = (p.stdout or "") + (("\n" + p.stderr) if p.stderr else "")
             ok = p.returncode == 0
         except (OSError, subprocess.SubprocessError) as exc:
             output = f"acceptance error: {exc}\n"
             ok = False
-        header = f"command: {cmd}\nstatus: {'PASS' if ok else 'FAIL'}\n\n"
+        header = f"command: {cmd}\ntarget: {executor} ({target_note})\nstatus: {'PASS' if ok else 'FAIL'}\n\n"
         out_file.write_text(header + output, encoding="utf-8")
         ws.append_log(f"[accept] {'PASS' if ok else 'FAIL'}")
         return ok, output
 
-    def _ensure_branch(self, cwd: str, branch: str, ws: RunWorkspace) -> str | None:
-        head = _git(cwd, "rev-parse", "HEAD")
+    def _ensure_branch(self, cwd: str, branch: str, ws: RunWorkspace, *, host: str | None = None) -> str | None:
+        head = _git(cwd, "rev-parse", "HEAD", host=host)
         if head.returncode != 0:
             return None
-        cur = _git(cwd, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip()
+        cur = _git(cwd, "symbolic-ref", "--short", "-q", "HEAD", host=host).stdout.strip()
         if branch and cur != branch:
-            chk = _git(cwd, "rev-parse", "--verify", branch)
+            chk = _git(cwd, "rev-parse", "--verify", branch, host=host)
             if chk.returncode == 0:
-                _git(cwd, "checkout", branch)
+                _git(cwd, "checkout", branch, host=host)
             else:
-                _git(cwd, "checkout", "-b", branch)
+                _git(cwd, "checkout", "-b", branch, host=host)
             ws.append_log(f"[git] switched to branch {branch}")
-        return _git(cwd, "rev-parse", "HEAD").stdout.strip()
+        return _git(cwd, "rev-parse", "HEAD", host=host).stdout.strip()
 
     def _run_relay(self, run_id: str, stop_event: threading.Event) -> None:
         try:
@@ -1116,6 +1300,7 @@ class AgentFlowRunner:
             cfg = run.get("config") or {}
             ws = self.workspace(run_id)
             cwd = run["cwd"]
+            host = str(cfg.get("host") or "").strip()
             agents: list[str] = cfg.get("agents") or ["codex", "agy"]
             max_rounds = int(cfg.get("max_rounds") or 10)
             turn_minutes = int(cfg.get("turn_minutes") or 20)
@@ -1128,14 +1313,14 @@ class AgentFlowRunner:
             kept = int((run.get("summary") or {}).get("kept_count") or 0)
             reverted = int((run.get("summary") or {}).get("reverted_count") or 0)
 
-            self._ensure_branch(cwd, branch, ws)
+            self._ensure_branch(cwd, branch, ws, host=host)
 
             for round_no in range(start_round, max_rounds + 1):
                 if stop_event.is_set():
                     break
                 agent = agents[(round_no - 1) % len(agents)]
                 rdir = ws.round_dir(round_no)
-                base_sha = _git(cwd, "rev-parse", "HEAD").stdout.strip() or "HEAD"
+                base_sha = _git(cwd, "rev-parse", "HEAD", host=host).stdout.strip() or "HEAD"
                 self.store.upsert_round(run_id, round_no, role="relay", agent=agent, status="running", started_at=now())
                 self.store.update_run(
                     run_id,
@@ -1147,7 +1332,7 @@ class AgentFlowRunner:
                         "headline": f"第 {round_no} 轮 · {agent} 执行中",
                     },
                 )
-                ws.append_log(f"\n=== Relay Turn {round_no} ({agent}) ===")
+                ws.append_log(f"\n=== Relay Turn {round_no} ({agent} @ {host or 'local'}) ===")
                 steers = ws.consume_pending_steers()
                 prompt = build_relay_prompt(
                     round_no=round_no,
@@ -1165,6 +1350,7 @@ class AgentFlowRunner:
                     out_dir=rdir,
                     timeout_sec=turn_minutes * 60,
                     stop_event=stop_event,
+                    host=host,
                     task_title=f"relay {cfg.get('name') or run_id} 第 {round_no} 轮",
                     keep_open=False,
                     on_log=ws.append_log,
@@ -1172,11 +1358,11 @@ class AgentFlowRunner:
                 if res["cancelled"]:
                     break
 
-                quarantined = sanitize_git_worktree(cwd, ws.quarantine_dir)
+                quarantined = sanitize_git_worktree(cwd, ws.quarantine_dir, host=host)
                 if quarantined:
                     ws.append_log(f"[hygiene] quarantined stray files out of git: {', '.join(quarantined)}")
 
-                dirty = _git(cwd, "status", "--porcelain").stdout.strip()
+                dirty = _git(cwd, "status", "--porcelain", host=host).stdout.strip()
                 one_line = parse_first_line_summary(res["answer"])
                 artifacts = {
                     "prompt": f"rounds/round-{round_no:02d}/prompt.md",
@@ -1199,10 +1385,10 @@ class AgentFlowRunner:
                         ended_at=now(),
                     )
                 else:
-                    _git(cwd, "add", "-A")
-                    _git(cwd, "commit", "-m", f"relay turn {round_no:02d} ({agent}): {one_line[:72]}")
-                    new_sha = _git(cwd, "rev-parse", "HEAD").stdout.strip()
-                    diff_stat = _git(cwd, "diff", "--stat", f"{base_sha}..{new_sha}").stdout
+                    _git(cwd, "add", "-A", host=host)
+                    _git(cwd, "commit", "-m", f"relay turn {round_no:02d} ({agent}): {one_line[:72]}", host=host)
+                    new_sha = _git(cwd, "rev-parse", "HEAD", host=host).stdout.strip()
+                    diff_stat = _git(cwd, "diff", "--stat", f"{base_sha}..{new_sha}", host=host).stdout
                     (rdir / "diff.stat").write_text(diff_stat, encoding="utf-8")
                     artifacts["diff"] = f"rounds/round-{round_no:02d}/diff.stat"
                     self.store.upsert_round(run_id, round_no, role="relay", agent=agent, status="accepting", commit_sha=new_sha, artifacts=artifacts)
@@ -1229,8 +1415,8 @@ class AgentFlowRunner:
                         reverted += 1
                         stalled += 1
                         archive = f"{slug}-turn-{round_no:02d}"
-                        _git(cwd, "branch", "-f", archive, new_sha)
-                        _git(cwd, "reset", "--hard", base_sha)
+                        _git(cwd, "branch", "-f", archive, new_sha, host=host)
+                        _git(cwd, "reset", "--hard", base_sha, host=host)
                         self.store.upsert_round(
                             run_id,
                             round_no,
@@ -1280,6 +1466,7 @@ class AgentFlowRunner:
             cfg = run.get("config") or {}
             ws = self.workspace(run_id)
             cwd = run["cwd"]
+            host = str(cfg.get("host") or "").strip()
             builder = str(cfg.get("builder") or "claude")
             reviewer = str(cfg.get("reviewer") or "codex")
             max_rounds = int(cfg.get("max_rounds") or 12)
@@ -1288,7 +1475,7 @@ class AgentFlowRunner:
             stall_limit = int(cfg.get("stall_limit") or 3)
             branch = str(cfg.get("branch") or "rlcr/task")
 
-            base_sha = (run.get("summary") or {}).get("base_sha") or self._ensure_branch(cwd, branch, ws) or "HEAD"
+            base_sha = (run.get("summary") or {}).get("base_sha") or self._ensure_branch(cwd, branch, ws, host=host) or "HEAD"
             self.store.update_run(run_id, merge_summary={"base_sha": base_sha})
 
             existing_rounds = self.store.list_rounds(run_id)
@@ -1300,7 +1487,7 @@ class AgentFlowRunner:
                 if stop_event.is_set():
                     break
                 rdir = ws.round_dir(round_no)
-                prev_sha = _git(cwd, "rev-parse", "HEAD").stdout.strip() or base_sha
+                prev_sha = _git(cwd, "rev-parse", "HEAD", host=host).stdout.strip() or base_sha
                 prev_feedback = ""
                 if round_no > 0:
                     pf = ws.round_dir(round_no - 1) / "feedback.md"
@@ -1319,7 +1506,7 @@ class AgentFlowRunner:
                         "headline": f"第 {round_no} 轮 · Builder ({builder}) {'漂移修复中' if drift else '开发中'}",
                     },
                 )
-                ws.append_log(f"\n=== RLCR Round {round_no} Builder ({builder}) ===")
+                ws.append_log(f"\n=== RLCR Round {round_no} Builder ({builder} @ {host or 'local'}) ===")
                 steers = ws.consume_pending_steers()
                 b_prompt = build_rlcr_builder_prompt(
                     round_no=round_no,
@@ -1341,6 +1528,7 @@ class AgentFlowRunner:
                     out_dir=rdir,
                     timeout_sec=turn_minutes * 60,
                     stop_event=stop_event,
+                    host=host,
                     task_title=f"rlcr {cfg.get('name') or run_id} 第 {round_no} 轮",
                     keep_open=True,
                     reuse_dispatch=builder_dispatch,
@@ -1353,17 +1541,17 @@ class AgentFlowRunner:
                     break
 
                 (rdir / "summary.md").write_text(b_res["answer"], encoding="utf-8")
-                quarantined = sanitize_git_worktree(cwd, ws.quarantine_dir)
+                quarantined = sanitize_git_worktree(cwd, ws.quarantine_dir, host=host)
                 if quarantined:
                     ws.append_log(f"[hygiene] quarantined stray files out of git: {', '.join(quarantined)}")
 
-                dirty = _git(cwd, "status", "--porcelain").stdout.strip()
+                dirty = _git(cwd, "status", "--porcelain", host=host).stdout.strip()
                 one_line = parse_first_line_summary(b_res["answer"])
                 if dirty:
-                    _git(cwd, "add", "-A")
-                    _git(cwd, "commit", "-m", f"rlcr round {round_no}: {one_line[:72]}")
-                head_sha = _git(cwd, "rev-parse", "HEAD").stdout.strip() or prev_sha
-                diff_stat = _git(cwd, "diff", "--stat", f"{prev_sha}..{head_sha}").stdout
+                    _git(cwd, "add", "-A", host=host)
+                    _git(cwd, "commit", "-m", f"rlcr round {round_no}: {one_line[:72]}", host=host)
+                head_sha = _git(cwd, "rev-parse", "HEAD", host=host).stdout.strip() or prev_sha
+                diff_stat = _git(cwd, "diff", "--stat", f"{prev_sha}..{head_sha}", host=host).stdout
                 (rdir / "diff.stat").write_text(diff_stat, encoding="utf-8")
 
                 artifacts = {
@@ -1383,7 +1571,7 @@ class AgentFlowRunner:
                 # Fresh read-only reviewer
                 self.store.upsert_round(run_id, round_no, role="review", agent=reviewer, status="reviewing", artifacts=artifacts)
                 self.store.update_run(run_id, merge_summary={"phase": "reviewing", "active_agent": reviewer, "headline": f"第 {round_no} 轮 · 新评审 ({reviewer}) 审查中"})
-                ws.append_log(f"\n=== RLCR Round {round_no} Reviewer ({reviewer}) ===")
+                ws.append_log(f"\n=== RLCR Round {round_no} Reviewer ({reviewer} @ {host or 'local'}) ===")
                 rev_dir = rdir / "review"
                 is_full = full_every > 0 and round_no > 0 and round_no % full_every == 0
                 r_prompt = build_rlcr_reviewer_prompt(
@@ -1405,6 +1593,7 @@ class AgentFlowRunner:
                     out_dir=rev_dir,
                     timeout_sec=min(turn_minutes * 60, 1200),
                     stop_event=stop_event,
+                    host=host,
                     task_title=f"rlcr {cfg.get('name') or run_id} 第 {round_no} 轮评审",
                     keep_open=False,
                     on_log=ws.append_log,
@@ -1413,11 +1602,11 @@ class AgentFlowRunner:
                     break
 
                 # Guard: reviewer must be strictly read-only.
-                rev_dirty = _git(cwd, "status", "--porcelain").stdout.strip()
+                rev_dirty = _git(cwd, "status", "--porcelain", host=host).stdout.strip()
                 if rev_dirty:
                     ws.append_log("[guard] reviewer modified worktree; reverting reviewer edits")
-                    _git(cwd, "checkout", "--", ".")
-                    sanitize_git_worktree(cwd, ws.quarantine_dir)
+                    _git(cwd, "checkout", "--", ".", host=host)
+                    sanitize_git_worktree(cwd, ws.quarantine_dir, host=host)
 
                 review_text = r_res["answer"]
                 (rdir / "review.md").write_text(review_text, encoding="utf-8")
