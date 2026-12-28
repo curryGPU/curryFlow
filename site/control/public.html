@@ -1502,7 +1502,13 @@ function renderDetail(r, opt = {}) {
       ${roundsSection}
       ${specEditor}
       <div class="card" style="margin-top:14px">
-        <div class="row-between" style="margin-bottom:8px"><strong>运行日志</strong><button class="btn sm" onclick="loadRunLog('${esc(r.id)}', true)">刷新日志</button></div>
+        <div class="row-between" style="margin-bottom:8px">
+          <strong>运行日志</strong>
+          <div class="row-gap">
+            <button class="btn sm" onclick="copyRunLog('${esc(r.id)}')">复制日志</button>
+            <button class="btn sm" onclick="loadRunLog('${esc(r.id)}', true)">刷新日志</button>
+          </div>
+        </div>
         <pre class="log-box" id="detail-log">点击“刷新日志”加载最新输出…</pre>
       </div>`;
   } else {
@@ -1583,7 +1589,13 @@ function renderDetail(r, opt = {}) {
         ${(s.last || d.last) ? `<div class="muted" style="font-size:12.5px;margin-top:8px">最后进度：${esc(s.last || d.last)}</div>` : ''}
       </div>
       <div class="card" style="margin-top:12px">
-        <div class="row-between" style="margin-bottom:8px"><strong>运行日志</strong><button class="btn sm" onclick="loadRunLog('${esc(r.id)}', true)">刷新日志</button></div>
+        <div class="row-between" style="margin-bottom:8px">
+          <strong>运行日志</strong>
+          <div class="row-gap">
+            <button class="btn sm" onclick="copyRunLog('${esc(r.id)}')">复制日志</button>
+            <button class="btn sm" onclick="loadRunLog('${esc(r.id)}', true)">刷新日志</button>
+          </div>
+        </div>
         <pre class="log-box" id="detail-log">${esc(state.logs[r.id] != null ? (state.logs[r.id] || '（暂无日志输出）') : '加载日志中…')}</pre>
       </div>
       <details class="diag">
@@ -1622,6 +1634,15 @@ function renderDetail(r, opt = {}) {
     newLog.textContent = state.logs[r.id] || '（暂无日志输出）';
     if (prevLogScroll) newLog.scrollTop = (prevLogScroll.atBottom && prevLogScroll.hadOverflow) ? newLog.scrollHeight : prevLogScroll.top;
   }
+}
+
+function copyRunLog(id) {
+  const txt = state.logs[id] != null ? String(state.logs[id]) : ($('#detail-log')?.textContent || '');
+  if (!txt || txt === '加载日志中…' || txt === '点击“刷新日志”加载最新输出…' || txt === '（暂无日志输出）') {
+    toast('当前还没有可复制的日志内容');
+    return;
+  }
+  copyText(txt);
 }
 
 async function loadRunLog(id, force = false) {
