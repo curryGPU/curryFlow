@@ -34,6 +34,7 @@ def json_value(value: str | None, default: Any = None) -> Any:
 
 TERMINAL_STATUSES = {
     "passed",
+    "skipped",
     "code_failed",
     "infra_failed",
     "cancelled",

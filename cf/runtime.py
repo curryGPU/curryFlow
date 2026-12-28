@@ -272,10 +272,12 @@ class LocalRunner:
             self.store.append_event("runner_error", run_id=run_id, attempt_id=attempt_id, step_id=step_id, data={"error": repr(exc)})
         existing = self.store.get_run(run_id) or {}
         status = "cancelled" if existing.get("status") == "cancelled" else ("passed" if code == 0 else "code_failed")
+        if code == 77 and existing.get("kind") == "ci-stage" and status != "cancelled":
+            status = "skipped"
         self.store.update_step(step_id, status=status, ended_at=now(), exit_code=code, detail_json={"log": str(log_path), "exit_code": code})
         self.store.update_attempt(attempt_id, status=status, ended_at=now(), actual_json={"exit_code": code, "log": str(log_path)})
         if existing.get("status") != "cancelled":
-            self.store.update_run(run_id, status=status, error=None if code == 0 else f"exit code {code}")
+            self.store.update_run(run_id, status=status, error=None if status in {"passed", "skipped"} else f"exit code {code}")
         self.store.append_event("process_finished", run_id=run_id, attempt_id=attempt_id, step_id=step_id, data={"status": status, "exit_code": code, "log": str(log_path)})
         with self._lock:
             self._processes.pop(run_id, None)

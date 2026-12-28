@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
@@ -334,21 +335,18 @@ def main(argv: list[str] | None = None) -> int:
                 pretty({"flows": [spec.__dict__ | {"function": None} for spec in FlowRegistry().list()]})
                 return 0
         if args.sub == "ci":
-            adapter = CIAdapter(store)
-            if args.ci_sub == "plan":
-                pretty({"stages": adapter.plan(str(Path(args.cwd).expanduser().resolve()), args.changed)})
-                return 0
-            result = adapter.run(
-                cwd=str(Path(args.cwd).expanduser().resolve()),
-                source_ref=args.source,
-                project=args.project,
-                changed=args.changed,
-                executor=args.executor,
-                selected=args.stage,
-                wait=True,
-            )
+            try:
+                adapter = CIAdapter(store)
+                if args.ci_sub == "plan":
+                    pretty({"stages": adapter.plan(str(Path(args.cwd).expanduser().resolve()), args.changed)})
+                    return 0
+                result = adapter.run(cwd=args.cwd, source_ref=args.source, project=args.project,
+                                     changed=args.changed, executor=args.executor, selected=args.stage)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                print(f"cf ci: {exc}", file=sys.stderr)
+                return 2
             pretty(result)
-            return 0
+            return {"passed": 0, "skipped": 77}.get(result["parent"]["status"], 1)
         if args.sub == "run":
             command = list(args.command)
             if command and command[0] == "--":
