@@ -979,11 +979,13 @@ function jobCardHtml(r) {
   }
   if (res.gpu) resPills.push(`<span class="pill mono">GPU ${esc(res.gpu)}</span>`);
 
+  const branch = s.branch || d.branch || (r.revision && r.revision.branch) || '';
   return `<div class="card clickable" onclick="openDetail('${esc(r.id)}')">
     <div class="row-between">
       <div class="row-gap">
         <strong>${esc(r.project || '未命名项目')}</strong>
         <span class="pill">${esc(loc || r.executor)}</span>
+        ${branch ? `<span class="pill mono" style="color:var(--blue);background:var(--blue-50);border-color:var(--blue-100)">⎇ ${esc(branch)}</span>` : ''}
       </div>
       <div class="row-gap">
         <span class="mono muted">${runDuration(r)}</span>
@@ -1443,6 +1445,8 @@ function renderDetail(r, opt = {}) {
     const res = jobResourceInfo(r);
     const loc = [s.machine || d.machine || (r.executor === 'local' ? '本机' : '-'), s.slot || d.slot].filter(Boolean).join(' / ');
     const commit = (s.commit || (d.commit ? String(d.commit).slice(0, 9) : '') || (r.revision && r.revision.head ? String(r.revision.head).slice(0, 9) : '') || '-');
+    const branch = s.branch || d.branch || (r.revision && r.revision.branch) || '';
+    const gitLabel = branch ? `${branch} · ${commit}` : commit;
 
     const memBarPct = res.memPct != null ? res.memPct : 0;
     const memBarCls = memBarPct > 85 ? 'hot' : (memBarPct > 65 ? 'warn' : '');
@@ -1497,7 +1501,7 @@ function renderDetail(r, opt = {}) {
         <div class="kv"><div class="k">项目</div><div class="v">${esc(r.project || '-')}</div></div>
         <div class="kv"><div class="k">机器 / 槽位</div><div class="v mono">${esc(loc)}</div></div>
         <div class="kv"><div class="k">耗时</div><div class="v mono">${runDuration(r)}</div></div>
-        <div class="kv"><div class="k">Git 代码版本</div><div class="v mono">${esc(commit)}</div></div>
+        <div class="kv"><div class="k">Git 分支 / 版本</div><div class="v mono">${esc(gitLabel)}</div></div>
       </div>
       ${resourceCard}
       <div class="card">

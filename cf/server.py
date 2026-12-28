@@ -146,6 +146,10 @@ class ControlPlane:
             machine = summ.get("machine") or det.get("machine")
             slot = summ.get("slot") or det.get("slot")
             flow_id = det.get("flow_id")
+            if not summ.get("branch"):
+                br = det.get("branch") or self.reconciler.resolve_branch(out.get("project") or "", det.get("commit") or summ.get("commit"))
+                if br:
+                    summ["branch"] = br
             if machine and slot:
                 mconf = (self.machines.config().get("machines") or {}).get(machine) or {}
                 sconf = (mconf.get("slots") or {}).get(slot) or {}

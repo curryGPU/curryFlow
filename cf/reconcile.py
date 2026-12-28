@@ -61,6 +61,92 @@ class FlowReconciler:
         self.interval = interval
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self._loop, name="cf-flow-reconcile", daemon=True)
+        self._branch_cache: dict[tuple[str, str], tuple[float, str]] = {}
+
+    def _project_repo_dirs(self, project: str) -> list[Path]:
+        dirs: list[Path] = []
+        if not project:
+            return dirs
+        cfg_path = Path(os.environ.get("CF_MACHINES_JSON") or (Path.home() / "curryflow/machines/machines.json"))
+        if cfg_path.is_file():
+            try:
+                cfg = json.loads(cfg_path.read_text())
+                pinfo = (cfg.get("projects") or {}).get(project)
+                if isinstance(pinfo, dict):
+                    home = pinfo.get("home")
+                    if isinstance(home, str) and home.strip():
+                        p = Path(home).expanduser()
+                        if p not in dirs:
+                            dirs.append(p)
+                    elif isinstance(home, dict):
+                        for val in home.values():
+                            if isinstance(val, str) and val.strip():
+                                p = Path(val).expanduser()
+                                if p not in dirs:
+                                    dirs.append(p)
+            except (OSError, ValueError):
+                pass
+        for cand in (
+            Path.home() / "code" / project,
+            Path.home() / "code" / "curryGPU" / project,
+            Path.home() / "orca" / "workspaces" / project,
+        ):
+            if cand not in dirs:
+                dirs.append(cand)
+        # Also inspect Orca child worktrees under ~/orca/workspaces/<project>/*
+        orca_root = Path.home() / "orca" / "workspaces" / project
+        if orca_root.is_dir():
+            for child in sorted(orca_root.iterdir()):
+                if child.is_dir() and (child / ".git").exists() and child not in dirs:
+                    dirs.append(child)
+        return [d for d in dirs if d.is_dir() and (d / ".git").exists()]
+
+    def resolve_branch(self, project: str, commit: str | None) -> str:
+        sha = str(commit or "").strip()
+        if not project or not sha:
+            return ""
+        key = (project, sha)
+        cached = self._branch_cache.get(key)
+        if cached and now() - cached[0] < 60.0:
+            return cached[1]
+        found = ""
+        for repo_dir in self._project_repo_dirs(project):
+            try:
+                # 1. Exact branch tip match (local first, then remote)
+                p = subprocess.run(
+                    ["git", "-C", str(repo_dir), "branch", "-a", "--points-at", sha, "--format=%(refname:short)"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                )
+                if p.returncode == 0 and p.stdout.strip():
+                    refs = [r.strip() for r in p.stdout.splitlines() if r.strip() and not r.strip().endswith("/HEAD")]
+                    local_refs = [r for r in refs if not r.startswith("origin/")]
+                    non_main = [r for r in local_refs if r != "main"]
+                    if non_main:
+                        found = non_main[0]
+                    elif local_refs:
+                        found = local_refs[0]
+                    elif refs:
+                        found = refs[0][len("origin/"):] if refs[0].startswith("origin/") else refs[0]
+                    if found:
+                        break
+                # 2. Check current checked-out worktree HEAD / ancestor branch
+                p2 = subprocess.run(
+                    ["git", "-C", str(repo_dir), "name-rev", "--name-only", "--refs=refs/heads/*", sha],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                )
+                if p2.returncode == 0:
+                    cand = p2.stdout.strip()
+                    if cand and cand != "undefined":
+                        found = cand
+                        break
+            except (OSError, subprocess.SubprocessError):
+                continue
+        self._branch_cache[key] = (now(), found)
+        return found
 
     def start(self) -> None:
         self.thread.start()
@@ -158,6 +244,7 @@ class FlowReconciler:
         peak_bytes = int(peak_raw) if isinstance(peak_raw, (int, float)) and peak_raw > 0 else 0
         peak_gib = round(peak_bytes / (1024 ** 3), 2) if peak_bytes > 0 else None
         mem_quota_gib = _mem_gib(job.get("mem"))
+        branch = str(job.get("branch") or "").strip() or self.resolve_branch(project, job.get("commit"))
         detail = {
             "source": "flow",
             "machine": machine,
@@ -170,6 +257,7 @@ class FlowReconciler:
             "mem_peak_gib": peak_gib,
             "gpu": job.get("gpu") or "",
             "commit": job.get("commit"),
+            "branch": branch,
             "flow_id": job.get("id"),
             "reason": job.get("reason"),
             "note": job.get("note"),
@@ -197,6 +285,7 @@ class FlowReconciler:
             "secs": job.get("secs"),
             "last": job.get("last"),
             "commit": (str(job.get("commit") or "")[:9] or None),
+            "branch": branch or None,
         }
         if existing is None:
             revision_id = self.store.create_revision_set(
