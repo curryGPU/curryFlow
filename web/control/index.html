@@ -1290,6 +1290,21 @@ async function openDetail(id, opt = {}) {
 }
 
 function renderDetail(r, opt = {}) {
+  const preserve = !!opt.preserveLog;
+  if (preserve) {
+    const ae = document.activeElement;
+    if (ae && (ae.id === 'steer-input' || ae.id === 'spec-editor')) return;
+  }
+  const prevLog = preserve ? $('#detail-log') : null;
+  const prevLogScroll = prevLog ? {
+    top: prevLog.scrollTop,
+    hadOverflow: prevLog.scrollHeight > prevLog.clientHeight + 4,
+    atBottom: (prevLog.scrollHeight - prevLog.scrollTop - prevLog.clientHeight) <= 28,
+  } : null;
+  const prevWinY = preserve ? window.scrollY : 0;
+  const prevDiagOpen = preserve ? $$('#detail-root details.diag').map((d) => d.open) : [];
+  const prevSteer = preserve ? ($('#steer-input')?.value || '') : '';
+
   const isAgent = r.kind === 'rlcr' || r.kind === 'relay';
   const s = r.summary || {};
   const cfg = r.config || {};
@@ -1518,25 +1533,45 @@ function renderDetail(r, opt = {}) {
     </div>
     ${bodyHtml}`;
 
-  if (!isAgent) loadRunLog(r.id, !opt.preserveLog);
+  if (preserve) {
+    $$('#detail-root details.diag').forEach((d, i) => { if (prevDiagOpen[i]) d.open = true; });
+    if (prevSteer && $('#steer-input')) $('#steer-input').value = prevSteer;
+    const newLog = $('#detail-log');
+    if (newLog && prevLogScroll) {
+      newLog.scrollTop = (prevLogScroll.atBottom && prevLogScroll.hadOverflow) ? newLog.scrollHeight : prevLogScroll.top;
+    }
+    window.scrollTo({ top: prevWinY, behavior: 'instant' });
+  }
+
+  if (!isAgent) {
+    loadRunLog(r.id, !preserve || r.status === 'running');
+  } else if (preserve && state.logs[r.id] != null && $('#detail-log')) {
+    const newLog = $('#detail-log');
+    newLog.textContent = state.logs[r.id] || '（暂无日志输出）';
+    if (prevLogScroll) newLog.scrollTop = (prevLogScroll.atBottom && prevLogScroll.hadOverflow) ? newLog.scrollHeight : prevLogScroll.top;
+  }
 }
 
 async function loadRunLog(id, force = false) {
   const el = $('#detail-log');
   if (!el) return;
   if (state.logInFlight[id]) return;
-  if (!force && state.logs[id] != null) {
+  const isInitial = state.logs[id] == null;
+  if (!force && !isInitial) {
     el.textContent = state.logs[id] || '（暂无日志输出）';
     return;
   }
   state.logInFlight[id] = true;
   try {
     const d = await api('runs/' + encodeURIComponent(id) + '/logs');
+    const prevText = state.logs[id];
     state.logs[id] = d.log || '';
     const box = $('#detail-log');
     if (box && state.detailId === id) {
+      const prevTop = box.scrollTop;
+      const wasAtBottom = isInitial || prevText === undefined || (box.scrollHeight - box.scrollTop - box.clientHeight) <= 28;
       box.textContent = state.logs[id] || '（暂无日志输出）';
-      box.scrollTop = box.scrollHeight;
+      box.scrollTop = wasAtBottom ? box.scrollHeight : prevTop;
     }
   } catch (e) {
     const box = $('#detail-log');
