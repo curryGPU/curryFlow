@@ -11,6 +11,44 @@ from typing import Any
 from .store import Store, now
 
 
+def _cpu_count(spec: Any) -> int:
+    if isinstance(spec, int):
+        return spec
+    if not spec:
+        return 0
+    total = 0
+    for part in str(spec).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, _, b = part.partition("-")
+            try:
+                total += int(b) - int(a) + 1
+            except ValueError:
+                continue
+        else:
+            try:
+                int(part)
+                total += 1
+            except ValueError:
+                continue
+    return total
+
+
+def _mem_gib(spec: Any) -> float | None:
+    if spec is None or spec == "":
+        return None
+    if isinstance(spec, (int, float)):
+        return round(float(spec), 2)
+    m = re.fullmatch(r"\s*([\d.]+)\s*([KMGT])i?B?\s*", str(spec), re.IGNORECASE)
+    if not m:
+        return None
+    val = float(m.group(1))
+    factor = {"K": 1 / (1024 * 1024), "M": 1 / 1024, "G": 1.0, "T": 1024.0}[m.group(2).upper()]
+    return round(val * factor, 2)
+
+
 _RETIRED_CI_RE = re.compile(r"(?:^|\s)OF_CI=yes\b|^#\s*ci\s+[^:]+:\s*(?:fetch|run)\b", re.MULTILINE)
 _STAGE_RE = re.compile(r"ci/accept\s+--stages?[ =]([\w,-]+)")
 
@@ -115,13 +153,22 @@ class FlowReconciler:
         machine = str(job.get("machine") or "unknown")
         project = str(job.get("project") or "")
         source_ref = f"flow:{machine}:{job.get('id', 'unknown')}"
+        threads = int(job.get("threads") or _cpu_count(job.get("cpus")) or 0)
+        peak_raw = job.get("peak") if job.get("peak") is not None else job.get("mem_peak")
+        peak_bytes = int(peak_raw) if isinstance(peak_raw, (int, float)) and peak_raw > 0 else 0
+        peak_gib = round(peak_bytes / (1024 ** 3), 2) if peak_bytes > 0 else None
+        mem_quota_gib = _mem_gib(job.get("mem"))
         detail = {
             "source": "flow",
             "machine": machine,
             "slot": job.get("slot"),
+            "threads": threads,
             "cpus": job.get("cpus"),
             "mem": job.get("mem"),
-            "mem_peak": job.get("peak") or job.get("mem_peak"),
+            "mem_quota_gib": mem_quota_gib,
+            "mem_peak": peak_bytes or None,
+            "mem_peak_gib": peak_gib,
+            "gpu": job.get("gpu") or "",
             "commit": job.get("commit"),
             "flow_id": job.get("id"),
             "reason": job.get("reason"),
@@ -140,8 +187,14 @@ class FlowReconciler:
             "headline": clean_cmd,
             "machine": machine,
             "slot": job.get("slot"),
+            "threads": threads,
             "cpus": job.get("cpus"),
             "mem": job.get("mem"),
+            "mem_quota_gib": mem_quota_gib,
+            "mem_peak_bytes": peak_bytes or None,
+            "mem_peak_gib": peak_gib,
+            "gpu": job.get("gpu") or "",
+            "secs": job.get("secs"),
             "last": job.get("last"),
             "commit": (str(job.get("commit") or "")[:9] or None),
         }
@@ -207,6 +260,7 @@ class FlowReconciler:
                 )
         if existing.get("status") != status or existing.get("summary") != summary:
             self.store.update_run(rid, status=status, error=job.get("note") or job.get("reason"), summary=summary)
+            self.store.set_run_times(rid, created_at=flow_start, updated_at=flow_updated, ended_at=flow_end)
             return 1
         return 0
 

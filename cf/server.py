@@ -139,6 +139,41 @@ class ControlPlane:
         out = dict(run)
         out["attempts"] = self.store.list_attempts(out["id"])
         out["steps"] = self.store.list_steps(out["id"])
+        if out.get("kind") in {"flow-external", "flow-job"}:
+            step0 = (out.get("steps") or [{}])[0]
+            det = step0.get("detail") or {}
+            summ = dict(out.get("summary") or {})
+            machine = summ.get("machine") or det.get("machine")
+            slot = summ.get("slot") or det.get("slot")
+            flow_id = det.get("flow_id")
+            if machine and slot:
+                mconf = (self.machines.config().get("machines") or {}).get(machine) or {}
+                sconf = (mconf.get("slots") or {}).get(slot) or {}
+                if sconf:
+                    summ["slot_max_threads"] = sconf.get("threads")
+                    summ["slot_max_mem"] = sconf.get("mem")
+                    if sconf.get("gpu") or sconf.get("gpus"):
+                        summ["slot_gpu"] = sconf.get("gpu") or sconf.get("gpus")
+            if out.get("status") == "running" and machine:
+                beat_doc = self.machines.beat_status()
+                for entry in list(beat_doc.get("machines") or []):
+                    if entry.get("name") != machine:
+                        continue
+                    beat = entry.get("beat") or {}
+                    if flow_id:
+                        for c in list(beat.get("containers") or []):
+                            if c.get("name") == f"cf-{flow_id}":
+                                mu = float(c.get("mem_used") or 0)
+                                summ["live_mem_gib"] = round(mu / (1024 ** 3), 2) if mu > 0 else None
+                                summ["live_procs"] = c.get("procs")
+                                break
+                    if slot:
+                        for bs in list(beat.get("slots") or []):
+                            if bs.get("name") == slot and bs.get("busy") is not None:
+                                summ["live_cpu_busy"] = round(float(bs.get("busy") or 0.0), 1)
+                                break
+                    break
+            out["summary"] = summ
         if out.get("kind") in {"rlcr", "relay"}:
             out["rounds"] = self.store.list_rounds(out["id"])
             if include_files:
@@ -360,7 +395,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _stream_events(self, query: dict[str, list[str]]) -> None:
         after_header = self.headers.get("Last-Event-ID")
-        after = int(after_header or query.get("after", [0])[0])
+        after_param = query.get("after", [None])[0]
+        if after_header is not None:
+            after = int(after_header)
+        elif after_param is not None:
+            after = int(after_param)
+        else:
+            # New stream subscribers start from the live tail instead of replaying history.
+            after = self.app.store.latest_event_seq()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")

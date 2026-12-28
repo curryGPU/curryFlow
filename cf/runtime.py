@@ -98,6 +98,7 @@ class LocalRunner:
         self._processes: dict[str, subprocess.Popen[str]] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._remote_jobs: dict[str, tuple[str, str]] = {}
+        self._log_cache: dict[str, tuple[float, str]] = {}
 
     def start(self, run_id: str) -> dict[str, Any]:
         run = self.store.get_run(run_id)
@@ -304,9 +305,17 @@ class LocalRunner:
         src = str(run.get("source_ref") or "")
         if not src.startswith("flow:"):
             return None
+        cache_key = f"{src}:{lines}"
+        now_ts = now()
+        with self._lock:
+            cached = self._log_cache.get(cache_key)
+            if cached and now_ts - cached[0] < 3.0:
+                return cached[1]
         try:
-            p = subprocess.run([self._flow_path(), "log", src[5:], "-n", str(lines)], capture_output=True, text=True, timeout=30)
+            p = subprocess.run([self._flow_path(), "log", src[5:], "-n", str(lines)], capture_output=True, text=True, timeout=20)
             if p.returncode == 0:
+                with self._lock:
+                    self._log_cache[cache_key] = (now(), p.stdout)
                 return p.stdout
         except (OSError, subprocess.SubprocessError):
             pass

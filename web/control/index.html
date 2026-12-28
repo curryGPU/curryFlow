@@ -377,7 +377,7 @@ details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
   <div class="topbar-inner">
     <div class="brand" onclick="showView('overview')">
       <span class="brand-mark">CF</span>
-      <span>CurryFlow <small>Control</small></span>
+      <span>CurryFlow <small>Control · v0.3.1</small></span>
     </div>
     <nav class="nav" id="top-nav">
       <button class="nav-btn active" data-view="overview">总览</button>
@@ -449,10 +449,11 @@ details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
       <h2>机器池作业 <span class="sub">仅展示新起点后的真实命令</span></h2>
       <div class="row-gap">
         <div class="seg" id="job-filter">
-          <button class="active" data-f="all">全部</button>
+          <button class="active" data-f="all">按状态分组</button>
           <button data-f="running">运行中</button>
-          <button data-f="passed">成功</button>
           <button data-f="failed">失败</button>
+          <button data-f="passed">已完成</button>
+          <button data-f="cancelled">已取消</button>
         </div>
         <button class="btn primary sm" onclick="openLaunch('job')">+ 派作业</button>
       </div>
@@ -700,6 +701,9 @@ let state = {
   jobFilter: 'all',
   overview: null,
   templates: null,
+  logs: {},
+  logInFlight: {},
+  detailInFlight: false,
 };
 
 function esc(v) {
@@ -716,6 +720,33 @@ function toast(msg) {
   el.classList.add('show');
   clearTimeout(el._t);
   el._t = setTimeout(() => el.classList.remove('show'), 2600);
+}
+
+let currentCopyCmd = '';
+async function copyText(text) {
+  const value = String(text ?? '');
+  if (!value) return toast('没有可复制的内容');
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(value);
+      return toast('已复制到剪贴板');
+    }
+  } catch (_) {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = value;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, value.length);
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    toast(ok ? '已复制到剪贴板' : '复制受限，请手动选中复制');
+  } catch (_) {
+    toast('复制受限，请手动选中复制');
+  }
 }
 
 async function api(path, opt = {}) {
@@ -831,13 +862,116 @@ function agentCardHtml(r) {
   </div>`;
 }
 
+/* Explain complex shell/cargo/ci commands in plain Chinese */
+function explainCommand(raw) {
+  const original = String(raw || '').trim();
+  let inner = original;
+  const bashM = original.match(/^(?:ba|z)?sh\s+-l?c\s+(['"])([\s\S]*)\1$/);
+  if (bashM) inner = bashM[2].trim();
+  inner = inner.replace(/^set\s+-[euo\s]+pipefail\s*;\s*/i, '').replace(/^set\s+-[euo]+\s*;\s*/i, '').trim();
+
+  const tags = [];
+  const targetM = inner.match(/\bCARGO_TARGET_DIR=(\S+)/);
+  if (targetM) tags.push({ k: '独立构建目录', v: targetM[1] });
+  if (inner.includes('/usr/bin/time')) tags.push({ k: '资源计时', v: 'time -v 统计耗时与峰值内存' });
+
+  const acceptM = inner.match(/ci\/accept(?:\s+--stage\s+([\w,-]+))?(?:\s+--timeout\s+(\d+))?/);
+  if (acceptM) {
+    const stage = acceptM[1] || '全部阶段';
+    if (acceptM[2]) tags.push({ k: '超时上限', v: acceptM[2] + 's' });
+    tags.unshift({ k: '验收阶段', v: stage });
+    return { title: `项目验收 · ${stage}`, tags, inner };
+  }
+
+  const cargoM = inner.match(/\bcargo\s+(test|build|run|bench|clippy|check)\b([\s\S]*)/);
+  if (cargoM) {
+    const sub = cargoM[1];
+    const rest = cargoM[2] || '';
+    const subLabel = { test: 'Rust 测试', build: 'Rust 编译', run: 'Rust 运行', bench: 'Rust 基准测试', clippy: 'Clippy 检查', check: 'Rust 语法检查' }[sub] || ('cargo ' + sub);
+    const pkgM = rest.match(/(?:-p|--package)\s+([\w-]+)/);
+    const pkg = pkgM ? pkgM[1] : (rest.includes('--workspace') ? '全部 workspace' : '');
+    const [beforeDash, afterDash = ''] = rest.split(/\s+--\s+/);
+    const tokens = beforeDash.trim().split(/\s+/).filter(Boolean);
+    let testName = '';
+    for (let i = 0; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (t === '-p' || t === '--package' || t === '--bin' || t === '--test' || t === '--example' || t === '--features') { i++; continue; }
+      if (t.startsWith('-')) continue;
+      testName = t;
+    }
+    if (pkg) tags.push({ k: '模块', v: pkg });
+    if (testName) tags.push({ k: '指定用例', v: testName });
+    if (rest.includes('--release')) tags.push({ k: '编译模式', v: 'Release 优化编译' });
+    if (rest.includes('--locked')) tags.push({ k: '依赖锁定', v: '严格按 Cargo.lock' });
+    if (beforeDash.includes('--lib')) tags.push({ k: '测试范围', v: '库内单元测试 (--lib)' });
+    if (afterDash.includes('--ignored')) tags.push({ k: '重型用例', v: '仅跑 #[ignore] 慢测' });
+    if (afterDash.includes('--nocapture')) tags.push({ k: '日志输出', v: '实时打印 stdout' });
+    const title = [subLabel, pkg, testName].filter(Boolean).join(' · ');
+    return { title, tags, inner };
+  }
+
+  if (/^find\s+/.test(inner)) {
+    return { title: '查找文件 · ' + inner.slice(0, 72), tags, inner };
+  }
+  return { title: inner.split('\n')[0].slice(0, 110) || original.slice(0, 110), tags, inner };
+}
+
+function fmtMemBytes(bytes) {
+  const b = Number(bytes) || 0;
+  if (b <= 0) return null;
+  if (b < 1024 ** 2) return Math.round(b / 1024) + ' KiB';
+  if (b < 1024 ** 3) return (b / (1024 ** 2)).toFixed(1) + ' MiB';
+  return (b / (1024 ** 3)).toFixed(2) + ' GiB';
+}
+
+function jobResourceInfo(r) {
+  const s = r.summary || {};
+  const d = ((r.steps || [])[0] || {}).detail || {};
+  const threads = Number(s.threads || d.threads || 0);
+  const cpus = s.cpus || d.cpus || '';
+  const memQuota = s.mem || d.mem || '';
+  const memQuotaGib = s.mem_quota_gib ?? d.mem_quota_gib ?? null;
+  const peakBytes = Number(s.mem_peak_bytes || d.mem_peak || 0);
+  const peakGib = s.mem_peak_gib ?? d.mem_peak_gib ?? (peakBytes > 0 ? Number((peakBytes / (1024 ** 3)).toFixed(2)) : null);
+  const liveGib = s.live_mem_gib ?? null;
+  const liveProcs = s.live_procs ?? null;
+  const liveCpuBusy = s.live_cpu_busy ?? null;
+  const slotMaxThreads = s.slot_max_threads ?? null;
+  const slotMaxMem = s.slot_max_mem || '';
+  const usedGib = r.status === 'running' ? (liveGib ?? peakGib) : peakGib;
+  const memPct = (usedGib != null && memQuotaGib > 0) ? Math.min(100, Math.round((usedGib / memQuotaGib) * 100)) : null;
+  const cpuPct = (liveCpuBusy != null && threads > 0) ? Math.min(100, Math.round((liveCpuBusy / threads) * 100)) : null;
+  const gpu = s.gpu || d.gpu || '';
+  return { threads, cpus, memQuota, memQuotaGib, peakBytes, peakGib, liveGib, liveProcs, liveCpuBusy, slotMaxThreads, slotMaxMem, usedGib, memPct, cpuPct, gpu };
+}
+
 function jobCardHtml(r) {
   const s = r.summary || {};
   const step = (r.steps || [])[0] || {};
   const d = step.detail || {};
-  const cmd = s.headline || d.clean_cmd || (r.command || []).join(' ');
+  const rawCmd = d.raw_cmd || s.headline || d.clean_cmd || (r.command || []).join(' ');
+  const exp = explainCommand(rawCmd);
+  const res = jobResourceInfo(r);
   const loc = [s.machine || d.machine || (r.executor === 'local' ? '本机' : ''), s.slot || d.slot].filter(Boolean).join(' / ');
   const last = s.last || d.last || '';
+
+  const resPills = [];
+  if (res.threads > 0) {
+    const slotCap = res.slotMaxThreads ? ` / 槽上限 ${res.slotMaxThreads}C` : '';
+    const liveCpu = r.status === 'running' && res.liveCpuBusy != null ? `实测 ${res.liveCpuBusy} / ` : '';
+    resPills.push(`<span class="pill ${r.status === 'running' && res.liveCpuBusy != null ? 'running' : ''} mono">${liveCpu}申请 ${res.threads}C${slotCap}</span>`);
+  }
+  if (r.status === 'running' && res.liveGib != null) {
+    resPills.push(`<span class="pill running mono">实时内存 ${res.liveGib} GiB / ${esc(res.memQuota || res.slotMaxMem || '-')}${res.memPct != null ? ' (' + res.memPct + '%)' : ''}</span>`);
+  } else if (res.peakBytes > 0) {
+    const peakTxt = fmtMemBytes(res.peakBytes);
+    const pctTxt = res.memPct != null ? ` (${res.memPct}%)` : '';
+    resPills.push(`<span class="pill mono">峰值 ${peakTxt} / ${esc(res.memQuota || res.slotMaxMem || '-')}${pctTxt}</span>`);
+  } else if (res.memQuota || res.slotMaxMem) {
+    resPills.push(`<span class="pill mono">内存上限 ${esc(res.memQuota || res.slotMaxMem)}</span>`);
+  }
+  if (res.gpu) resPills.push(`<span class="pill mono">GPU ${esc(res.gpu)}</span>`);
+
   return `<div class="card clickable" onclick="openDetail('${esc(r.id)}')">
     <div class="row-between">
       <div class="row-gap">
@@ -849,20 +983,70 @@ function jobCardHtml(r) {
         ${pill(r.status)}
       </div>
     </div>
-    <div class="cmd-chip"><code>${esc(cmd)}</code></div>
+    <div style="margin-top:7px;font-weight:600;font-size:13.5px;line-height:1.45;word-break:break-word">${esc(exp.title)}</div>
+    ${resPills.length ? `<div class="row-gap" style="margin-top:7px">${resPills.join('')}</div>` : ''}
     ${last ? `<div class="muted" style="font-size:12px;margin-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">进度 · ${esc(last)}</div>` : ''}
     <div class="row-between muted" style="font-size:11.5px;margin-top:6px">
-      <span class="mono">${esc(r.id)}</span>
+      <span class="mono">${esc(r.id)}${s.commit ? ' · Git ' + esc(s.commit) : ''}</span>
       <span>${fmtAgo(r.updated_at)}</span>
     </div>
   </div>`;
 }
 
+function renderGroupedJobs(jobs) {
+  if (!jobs.length) return '<div class="empty"><h3>暂无匹配的机器作业</h3><p>发起新作业或切换筛选条件查看。</p></div>';
+  const buckets = [
+    { key: 'running', title: '运行中 / 排队中', dot: 'var(--blue)', items: jobs.filter((r) => ['running', 'queued'].includes(r.status)), collapse: false },
+    { key: 'failed', title: '执行失败 / 环境异常', dot: 'var(--red)', items: jobs.filter((r) => ['code_failed', 'infra_failed'].includes(r.status)), collapse: false },
+    { key: 'passed', title: '已完成', dot: 'var(--green)', items: jobs.filter((r) => r.status === 'passed'), collapse: false },
+    { key: 'cancelled', title: '已取消', dot: 'var(--gold-ink)', items: jobs.filter((r) => r.status === 'cancelled'), collapse: true },
+  ];
+  const other = jobs.filter((r) => !['running', 'queued', 'code_failed', 'infra_failed', 'passed', 'cancelled'].includes(r.status));
+  if (other.length) buckets.push({ key: 'other', title: '其他状态', dot: 'var(--muted)', items: other, collapse: false });
+
+  return buckets.filter((b) => b.items.length).map((b) => {
+    const header = `<span style="display:inline-flex;align-items:center;gap:7px;font-weight:700;font-size:14px"><span style="color:${b.dot}">●</span> ${b.title} <span class="pill mono">${b.items.length}</span></span>`;
+    if (b.collapse && b.items.length > 2) {
+      return `<details class="diag" style="margin-top:4px"><summary>${header} <span class="muted" style="font-weight:400;font-size:12px;margin-left:6px">点击展开查看</span></summary><div class="stack" style="margin-top:10px">${b.items.map(jobCardHtml).join('')}</div></details>`;
+    }
+    return `<div style="margin-top:4px"><div class="row-between" style="margin-bottom:8px">${header}</div><div class="stack">${b.items.map(jobCardHtml).join('')}</div></div>`;
+  }).join('');
+}
+
+function fmtGib(g) {
+  g = Number(g) || 0;
+  if (g >= 1024) return (g / 1024).toFixed(1) + ' TiB';
+  return (g < 10 ? g.toFixed(1) : Math.round(g)) + ' GiB';
+}
+
+function fmtAgeSec(sec) {
+  if (sec == null) return '';
+  sec = Math.max(0, Math.floor(Number(sec)));
+  if (sec < 90) return sec + 's 前';
+  if (sec < 3600) return Math.floor(sec / 60) + 'm 前';
+  return Math.floor(sec / 3600) + 'h 前';
+}
+
 function machineCardHtml(m) {
-  const cpuPct = m.total_cpus ? Math.min(100, Math.round((m.used_cpus / m.total_cpus) * 100)) : 0;
-  const memPct = m.total_mem_gib ? Math.min(100, Math.round((m.used_mem_gib / m.total_mem_gib) * 100)) : 0;
+  const hasBeat = !!m.has_beat;
+  const cpuVal = hasBeat && m.host_cpus > 0 ? (m.host_busy_cpus ?? 0) : m.used_cpus;
+  const cpuMax = hasBeat && m.host_cpus > 0 ? m.host_cpus : m.total_cpus;
+  const memVal = hasBeat && m.host_mem_total_gib > 0 ? m.host_mem_used_gib : m.used_mem_gib;
+  const memMax = hasBeat && m.host_mem_total_gib > 0 ? m.host_mem_total_gib : m.total_mem_gib;
+  const cpuPct = cpuMax ? Math.min(100, Math.round((cpuVal / cpuMax) * 100)) : 0;
+  const memPct = memMax ? Math.min(100, Math.round((memVal / memMax) * 100)) : 0;
   const cpuCls = cpuPct > 90 ? 'hot' : (cpuPct > 70 ? 'warn' : '');
-  const memCls = memPct > 85 ? 'hot' : (memPct > 65 ? 'warn' : '');
+  const memCls = memPct > 85 ? 'hot' : (memPct > 70 ? 'warn' : '');
+
+  const cpuLabel = hasBeat && m.host_cpus > 0
+    ? `实测 CPU${m.host_load != null ? ` · load ${m.host_load}` : ''}`
+    : '池分配 CPU';
+  const cpuText = hasBeat && m.host_cpus > 0
+    ? `${cpuVal} / ${cpuMax} 核` + (m.used_cpus > 0 ? ` (作业 ${m.used_cpus})` : '')
+    : `${cpuVal} / ${cpuMax} 核`;
+  const memLabel = hasBeat && m.host_mem_total_gib > 0 ? `实测内存 (${memPct}%)` : '池分配内存';
+  const memText = `${memVal} / ${memMax} GiB`;
+
   const slotsHtml = (m.slots || []).map((sl) => {
     const click = sl.job ? `onclick="openDetail('${esc(sl.job.run_id)}')"` : '';
     const cap = sl.threads ? ` · ${sl.threads}C` : '';
@@ -871,12 +1055,32 @@ function machineCardHtml(m) {
       : (sl.reserved ? `${cap} · 专供${sl.owner ? ' ' + esc(sl.owner) : ''}` : cap);
     return `<span class="slot ${esc(sl.state)}" ${click} title="${esc(sl.note || sl.name)}"><span class="sdot"></span><span class="mono">${esc(sl.name)}</span><span>${extra}</span></span>`;
   }).join('');
+
+  const gpuHtml = (m.gpu_stats || []).length
+    ? `<div class="slots" style="margin-top:8px">${m.gpu_stats.map((g) => {
+        const gPct = g.mem_total_gib ? Math.round((g.mem_used_gib / g.mem_total_gib) * 100) : 0;
+        const busyCls = g.util >= 10 || gPct >= 20 ? 'busy' : 'idle';
+        return `<span class="slot ${busyCls}"><span class="sdot"></span><span>${esc(g.name)} #${g.index}</span><span class="mono">${g.util}% · ${g.mem_used_gib}/${g.mem_total_gib}G</span></span>`;
+      }).join('')}</div>`
+    : '';
+
+  const diskHtml = (m.disks || []).length
+    ? `<div class="row-gap muted" style="font-size:11.5px;margin-top:8px">${m.disks.map((d) => {
+        const warn = d.used_pct >= 90 ? 'color:var(--red);font-weight:600' : (d.used_pct >= 80 ? 'color:var(--gold-ink);font-weight:600' : '');
+        return `<span class="mono" style="${warn}">盘 ${esc(d.mount)} ${d.used_pct}% (剩 ${fmtGib(d.free_gib)})</span>`;
+      }).join(' · ')}</div>`
+    : '';
+
   const jobsHtml = (m.running_jobs || []).map((j) =>
     `<div class="cmd-chip" style="cursor:pointer" onclick="openDetail('${esc(j.run_id)}')"><code>${esc(j.project ? `[${j.project}] ` : '')}${esc(j.cmd)}</code><span class="mono muted">${esc(j.slot || '')} ${fmtDur(j.secs)}</span></div>`
   ).join('');
-  const gpus = (m.gpus || []).length ? `<span class="pill">${m.gpus.length} GPU</span>` : '';
+  const gpus = !(m.gpu_stats || []).length && (m.gpus || []).length ? `<span class="pill">${m.gpus.length} GPU</span>` : '';
+  const agePill = m.beat_age_sec != null
+    ? `<span class="pill ${m.stale ? 'unreachable' : ''}">${m.stale ? '心跳超时 ' : '心跳 '}${fmtAgeSec(m.beat_age_sec)}</span>`
+    : '';
   const tags = [
     pill(m.state),
+    agePill,
     m.runtime ? `<span class="pill">${esc(m.runtime)}</span>` : '',
     m.auto ? '<span class="pill">自动队列</span>' : '',
     m.shared ? '<span class="pill">共享</span>' : '',
@@ -891,17 +1095,19 @@ function machineCardHtml(m) {
     ${m.about ? `<div class="muted" style="font-size:12.5px;margin-top:6px">${esc(m.about)}</div>` : ''}
     ${m.closed_reason ? `<div class="muted" style="font-size:12px;margin-top:4px;color:var(--gold-ink)">关闭原因：${esc(m.closed_reason)}</div>` : ''}
     ${m.caution_reason ? `<div style="font-size:12px;margin-top:6px;padding:6px 9px;border-radius:8px;background:var(--gold-50);color:var(--gold-ink);border:1px solid color-mix(in srgb,var(--gold) 40%,var(--line))">注意：${esc(m.caution_reason)}</div>` : ''}
-    ${m.total_cpus > 0 ? `<div class="grid-2" style="margin-top:10px;gap:10px">
+    ${(cpuMax > 0 || memMax > 0) ? `<div class="grid-2" style="margin-top:10px;gap:10px">
       <div class="meter">
-        <div class="meter-top"><span>CPU 核</span><b>${m.used_cpus} / ${m.total_cpus}</b></div>
+        <div class="meter-top"><span>${esc(cpuLabel)}</span><b>${esc(cpuText)}</b></div>
         <div class="bar ${cpuCls}"><i style="width:${cpuPct}%"></i></div>
       </div>
       <div class="meter">
-        <div class="meter-top"><span>内存</span><b>${m.used_mem_gib} / ${m.total_mem_gib} GiB</b></div>
+        <div class="meter-top"><span>${esc(memLabel)}</span><b>${esc(memText)}</b></div>
         <div class="bar ${memCls}"><i style="width:${memPct}%"></i></div>
       </div>
     </div>` : ''}
+    ${gpuHtml}
     ${slotsHtml ? `<div class="slots">${slotsHtml}</div>` : ''}
+    ${diskHtml}
     ${jobsHtml}
   </div>`;
 }
@@ -934,6 +1140,12 @@ function renderOverview() {
   $('#attention-slot').innerHTML = banners.join('');
 
   // KPIs
+  const hasTelemetry = !!m.telemetry_available;
+  const kpiCpuVal = hasTelemetry ? (totals.host_busy_cpus || 0) : (totals.used_cpus || 0);
+  const kpiCpuMax = hasTelemetry ? (totals.host_total_cpus || totals.total_cpus || 0) : (totals.total_cpus || 0);
+  const kpiMemVal = hasTelemetry ? (totals.host_mem_used_gib || 0) : (totals.used_mem_gib || 0);
+  const kpiMemMax = hasTelemetry ? (totals.host_mem_total_gib || totals.total_mem_gib || 0) : (totals.total_mem_gib || 0);
+
   $('#kpi-row').innerHTML = `
     <div class="card kpi clickable" onclick="showView('agents')">
       <div class="label">Agent 编排</div>
@@ -946,14 +1158,14 @@ function renderOverview() {
       <div class="foot">排队 ${totals.queued_jobs || 0} · 本期共 ${(ov.jobs || []).length} 条</div>
     </div>
     <div class="card kpi clickable" onclick="showView('machines')">
-      <div class="label">算力核池</div>
-      <div class="val">${totals.used_cpus || 0} <span class="muted" style="font-size:13px;font-weight:500">/ ${totals.total_cpus || 0} 核</span></div>
-      <div class="foot">${totals.online || 0} 台在线节点</div>
+      <div class="label">${hasTelemetry ? '实测 CPU 忙核' : '算力核池'}</div>
+      <div class="val">${kpiCpuVal} <span class="muted" style="font-size:13px;font-weight:500">/ ${kpiCpuMax} 核</span></div>
+      <div class="foot">${totals.online || 0} 台在线 · 池已派 ${totals.used_cpus || 0}/${totals.total_cpus || 0}</div>
     </div>
     <div class="card kpi clickable" onclick="showView('machines')">
-      <div class="label">内存分配</div>
-      <div class="val">${totals.used_mem_gib || 0} <span class="muted" style="font-size:13px;font-weight:500">/ ${totals.total_mem_gib || 0} GiB</span></div>
-      <div class="foot">${(m.alerts || []).length ? (m.alerts.length + ' 条告警') : '机器池状态健康'}</div>
+      <div class="label">${hasTelemetry ? '实测内存占用' : '内存分配'}</div>
+      <div class="val">${kpiMemVal} <span class="muted" style="font-size:13px;font-weight:500">/ ${kpiMemMax} GiB</span></div>
+      <div class="foot">${(m.alerts || []).length ? (m.alerts.length + ' 条告警') : '机器池心跳正常'}</div>
     </div>`;
 
   // Overview Agents
@@ -962,10 +1174,25 @@ function renderOverview() {
     ? agList.map(agentCardHtml).join('')
     : `<div class="empty"><h3>还没有 RLCR / Relay 任务</h3><p>任务定义将保存在代码库外部，零 Git 污染，支持随时改约束与人工 Steer。</p><button class="btn primary sm" onclick="openLaunch('rlcr')">+ 发起第一个 Agent 任务</button></div>`;
 
-  // Overview Jobs
-  const jobList = (ov.jobs || []).slice(0, 5);
-  $('#ov-jobs').innerHTML = jobList.length
-    ? jobList.map(jobCardHtml).join('')
+  // Overview Jobs: prioritize active & non-cancelled recent runs, separated clearly
+  const allJobs = ov.jobs || [];
+  const ovActive = allJobs.filter((r) => ['running', 'queued'].includes(r.status));
+  const ovDone = allJobs.filter((r) => ['code_failed', 'infra_failed', 'passed'].includes(r.status)).slice(0, Math.max(2, 5 - ovActive.length));
+  const ovCancelledCount = allJobs.filter((r) => r.status === 'cancelled').length;
+  const ovParts = [];
+  if (ovActive.length) {
+    ovParts.push(`<div class="muted" style="font-size:12px;font-weight:600"><span style="color:var(--blue)">●</span> 运行中 (${ovActive.length})</div>` + ovActive.map(jobCardHtml).join(''));
+  }
+  if (ovDone.length) {
+    ovParts.push(`<div class="muted" style="font-size:12px;font-weight:600;margin-top:4px"><span style="color:var(--green)">●</span> 最近结束 (${ovDone.length})</div>` + ovDone.map(jobCardHtml).join(''));
+  }
+  if (ovCancelledCount && !ovParts.length) {
+    ovParts.push(`<div class="muted" style="font-size:12px;font-weight:600"><span style="color:var(--gold-ink)">●</span> 已取消 (${ovCancelledCount})</div>` + allJobs.filter((r) => r.status === 'cancelled').slice(0, 3).map(jobCardHtml).join(''));
+  } else if (ovCancelledCount) {
+    ovParts.push(`<div class="row-between muted" style="font-size:12px;padding:4px 2px"><span>另有 ${ovCancelledCount} 条已取消作业</span><button class="btn sm" onclick="state.jobFilter='cancelled';showView('jobs');renderOverview()">查看已取消</button></div>`);
+  }
+  $('#ov-jobs').innerHTML = ovParts.length
+    ? ovParts.join('')
     : `<div class="empty"><h3>新起点暂无机器作业</h3><p>你在终端敲 <span class="mono">flow run</span> 或从这里发起的作业会实时出现，老 CI 噪音已彻底过滤。</p><button class="btn sm" onclick="openLaunch('job')">+ 发起机器作业</button></div>`;
 
   // All machines ordered cleanly: active jobs -> online -> caution -> ephemeral/other -> closed
@@ -981,7 +1208,7 @@ function renderOverview() {
     (b.total_cpus - a.total_cpus) ||
     a.name.localeCompare(b.name)
   );
-  $('#ov-pool-sub').textContent = `${totals.online || 0} / ${totals.total || 0} 台在线 · 已用 ${totals.used_cpus || 0}/${totals.total_cpus || 0} 核`;
+  $('#ov-pool-sub').textContent = `${totals.online || 0} / ${totals.total || 0} 台在线 · ` + (hasTelemetry ? `实测忙核 ${kpiCpuVal}/${kpiCpuMax} · 内存 ${kpiMemVal}/${kpiMemMax} GiB` : `已用 ${totals.used_cpus || 0}/${totals.total_cpus || 0} 核`);
   $('#ov-machines').innerHTML = allMachines.map(machineCardHtml).join('') || '<div class="empty"><p>未发现已登记机器</p></div>';
 
   // Populate Agents view
@@ -994,23 +1221,27 @@ function renderOverview() {
     ? filteredAgents.map(agentCardHtml).join('')
     : `<div class="empty"><h3>当前筛选下没有 Agent 任务</h3><p>支持通过 Web 直接发起，或在聊天里用 curryflow skill 自动同步上屏。</p><button class="btn primary sm" onclick="openLaunch('rlcr')">+ 发起 RLCR / Relay</button></div>`;
 
-  // Populate Jobs view
-  const filteredJobs = (ov.jobs || []).filter((r) => {
-    if (state.jobFilter === 'all') return true;
-    if (state.jobFilter === 'running') return ['running', 'queued'].includes(r.status);
-    if (state.jobFilter === 'failed') return ['code_failed', 'infra_failed'].includes(r.status);
-    return r.status === state.jobFilter;
-  });
-  $('#jobs-list').innerHTML = filteredJobs.length
-    ? filteredJobs.map(jobCardHtml).join('')
-    : `<div class="empty"><h3>暂无匹配的机器作业</h3><p>发起新作业或切换筛选条件查看。</p></div>`;
+  // Populate Jobs view (grouped by status when filter === 'all')
+  $$('#job-filter button').forEach((x) => x.classList.toggle('active', x.dataset.f === state.jobFilter));
+  if (state.jobFilter === 'all') {
+    $('#jobs-list').innerHTML = renderGroupedJobs(ov.jobs || []);
+  } else {
+    const filteredJobs = (ov.jobs || []).filter((r) => {
+      if (state.jobFilter === 'running') return ['running', 'queued'].includes(r.status);
+      if (state.jobFilter === 'failed') return ['code_failed', 'infra_failed'].includes(r.status);
+      return r.status === state.jobFilter;
+    });
+    $('#jobs-list').innerHTML = filteredJobs.length
+      ? filteredJobs.map(jobCardHtml).join('')
+      : `<div class="empty"><h3>暂无匹配的机器作业</h3><p>发起新作业或切换筛选条件查看。</p></div>`;
+  }
 
   // Populate Machines view
-  $('#machines-sub').textContent = m.available ? `共 ${totals.total || 0} 台登记节点 · ${totals.online || 0} 台在线算力` : (m.error || '未连接到 flow ls');
+  $('#machines-sub').textContent = m.available ? `共 ${totals.total || 0} 台登记节点 · ${totals.online || 0} 台在线算力` + (hasTelemetry ? ' · 已接入实时心跳' : '') : (m.error || '未连接到 flow ls');
   $('#machines-kpi').innerHTML = `
     <div class="card kpi"><div class="label">在线算力机</div><div class="val">${totals.online || 0} <span class="muted" style="font-size:13px">/ ${totals.total || 0}</span></div></div>
-    <div class="card kpi"><div class="label">总核池占用</div><div class="val">${totals.used_cpus || 0} <span class="muted" style="font-size:13px">/ ${totals.total_cpus || 0}</span></div></div>
-    <div class="card kpi"><div class="label">总内存占用</div><div class="val">${totals.used_mem_gib || 0} <span class="muted" style="font-size:13px">/ ${totals.total_mem_gib || 0} GiB</span></div></div>
+    <div class="card kpi"><div class="label">${hasTelemetry ? '实测 CPU 忙核' : '总核池占用'}</div><div class="val">${kpiCpuVal} <span class="muted" style="font-size:13px">/ ${kpiCpuMax}</span></div></div>
+    <div class="card kpi"><div class="label">${hasTelemetry ? '实测内存占用' : '总内存占用'}</div><div class="val">${kpiMemVal} <span class="muted" style="font-size:13px">/ ${kpiMemMax} GiB</span></div></div>
     <div class="card kpi"><div class="label">运行 / 排队</div><div class="val">${totals.running_jobs || 0} <span class="muted" style="font-size:13px">/ ${totals.queued_jobs || 0}</span></div></div>`;
 
   const activeM = allMachines.filter((x) => x.state !== 'closed' && x.total_cpus > 0);
@@ -1028,19 +1259,30 @@ function renderOverview() {
 }
 
 /* Detail View */
-async function openDetail(id) {
+async function openDetail(id, opt = {}) {
+  const silent = !!opt.silent;
+  if (silent && state.detailInFlight) return;
   state.detailId = id;
-  showView('detail');
-  $('#detail-root').innerHTML = '<div class="card muted">读取详情中…</div>';
+  if (!silent) {
+    showView('detail');
+    $('#detail-root').innerHTML = '<div class="card muted">读取详情中…</div>';
+  }
+  state.detailInFlight = true;
   try {
     const r = await api('runs/' + encodeURIComponent(id));
-    renderDetail(r);
+    if (state.view === 'detail' && state.detailId === id) {
+      renderDetail(r, { preserveLog: silent });
+    }
   } catch (e) {
-    $('#detail-root').innerHTML = `<div class="card"><p style="color:var(--red)">加载失败：${esc(e.message)}</p><button class="btn sm" onclick="showView(state.prevView)">返回</button></div>`;
+    if (!silent) {
+      $('#detail-root').innerHTML = `<div class="card"><p style="color:var(--red)">加载失败：${esc(e.message)}</p><button class="btn sm" onclick="showView(state.prevView)">返回</button></div>`;
+    }
+  } finally {
+    state.detailInFlight = false;
   }
 }
 
-function renderDetail(r) {
+function renderDetail(r, opt = {}) {
   const isAgent = r.kind === 'rlcr' || r.kind === 'relay';
   const s = r.summary || {};
   const cfg = r.config || {};
@@ -1157,55 +1399,126 @@ function renderDetail(r) {
   } else {
     const step = (r.steps || [])[0] || {};
     const d = step.detail || {};
-    const cleanCmd = s.headline || d.clean_cmd || (r.command || []).join(' ');
+    const rawCmd = d.raw_cmd || s.headline || d.clean_cmd || (r.command || []).join(' ');
+    const exp = explainCommand(rawCmd);
+    const res = jobResourceInfo(r);
     const loc = [s.machine || d.machine || (r.executor === 'local' ? '本机' : '-'), s.slot || d.slot].filter(Boolean).join(' / ');
     const commit = (s.commit || (d.commit ? String(d.commit).slice(0, 9) : '') || (r.revision && r.revision.head ? String(r.revision.head).slice(0, 9) : '') || '-');
+
+    const memBarPct = res.memPct != null ? res.memPct : 0;
+    const memBarCls = memBarPct > 85 ? 'hot' : (memBarPct > 65 ? 'warn' : '');
+    const cpuBarPct = res.cpuPct != null ? res.cpuPct : (res.threads && res.slotMaxThreads ? Math.min(100, Math.round((res.threads / res.slotMaxThreads) * 100)) : (res.threads ? 100 : 0));
+    const cpuSummary = r.status === 'running' && res.liveCpuBusy != null
+      ? `实测 ${res.liveCpuBusy} / 申请 ${res.threads || '-'} 线程`
+      : `申请 ${res.threads || '-'} 线程${res.cpus ? ' (' + res.cpus + ')' : ''}`;
+    const memSummary = r.status === 'running' && res.liveGib != null
+      ? `实时 ${res.liveGib} GiB / ${res.memQuota || '-'}${res.memPct != null ? ' (' + res.memPct + '%)' : ''}`
+      : (res.peakBytes > 0
+          ? `峰值 ${fmtMemBytes(res.peakBytes)} / ${res.memQuota || '-'}${res.memPct != null ? ' (' + res.memPct + '%)' : ''}`
+          : (res.memQuota ? `配额 ${res.memQuota}（等待采样）` : '-'));
+    const slotLimitLine = (res.slotMaxThreads || res.slotMaxMem)
+      ? `<div class="row-gap muted" style="font-size:12px;margin-top:8px">
+          <span>槽位 <strong class="mono" style="color:var(--ink)">${esc(s.slot || d.slot || '-')}</strong> 配置上限：</span>
+          ${res.slotMaxThreads ? `<span class="pill mono">${res.slotMaxThreads} 线程</span>` : ''}
+          ${res.slotMaxMem ? `<span class="pill mono">${esc(res.slotMaxMem)}</span>` : ''}
+          ${res.liveProcs != null ? `<span class="pill mono">当前 ${res.liveProcs} 进程</span>` : ''}
+        </div>`
+      : '';
+    const memHint = (res.memPct != null && res.memPct < 33 && res.memQuotaGib >= 8 && r.status !== 'running')
+      ? `<div class="muted" style="font-size:12px;margin-top:6px">提示：本次峰值内存仅占申请上限的 ${res.memPct}%，下次可适当调小 <span class="mono">--mem</span> 提升机器池并发。</div>`
+      : '';
+    const resourceCard = (res.threads > 0 || res.memQuota || res.peakBytes > 0 || res.gpu || res.slotMaxThreads || res.slotMaxMem)
+      ? `<div class="card" style="margin-bottom:12px">
+          <div class="row-between" style="margin-bottom:10px">
+            <strong>执行期资源开销与槽位上限</strong>
+            ${res.gpu ? `<span class="pill mono">GPU ${esc(res.gpu)}</span>` : ''}
+          </div>
+          <div class="grid-2" style="gap:12px">
+            <div class="meter">
+              <div class="meter-top"><span>${r.status === 'running' && res.liveCpuBusy != null ? '实时 CPU / 申请线程' : '申请 CPU 线程'}</span><b>${esc(cpuSummary)}</b></div>
+              <div class="bar"><i style="width:${cpuBarPct}%"></i></div>
+            </div>
+            <div class="meter">
+              <div class="meter-top"><span>${r.status === 'running' ? '实时内存 / 申请上限' : '峰值内存 / 申请上限'}</span><b>${esc(memSummary)}</b></div>
+              <div class="bar ${memBarCls}"><i style="width:${memBarPct}%"></i></div>
+            </div>
+          </div>
+          ${slotLimitLine}
+          ${memHint}
+        </div>`
+      : '';
+
+    const breakdownHtml = exp.tags.length
+      ? `<div class="slots" style="margin-top:8px">${exp.tags.map((t) => `<span class="slot"><span class="muted">${esc(t.k)}</span><span class="mono" style="font-weight:600;color:var(--ink)">${esc(t.v)}</span></span>`).join('')}</div>`
+      : '';
+
+    currentCopyCmd = rawCmd;
     bodyHtml = `
       <div class="kv-grid">
         <div class="kv"><div class="k">项目</div><div class="v">${esc(r.project || '-')}</div></div>
         <div class="kv"><div class="k">机器 / 槽位</div><div class="v mono">${esc(loc)}</div></div>
         <div class="kv"><div class="k">耗时</div><div class="v mono">${runDuration(r)}</div></div>
-        <div class="kv"><div class="k">提交</div><div class="v mono">${esc(commit)}</div></div>
+        <div class="kv"><div class="k">Git 代码版本</div><div class="v mono">${esc(commit)}</div></div>
       </div>
+      ${resourceCard}
       <div class="card">
-        <div class="row-between"><strong>执行命令</strong><button class="btn sm" onclick="navigator.clipboard?.writeText(${JSON.stringify(cleanCmd)});toast('已复制命令')">复制</button></div>
-        <div class="cmd-chip wrap"><code>${esc(cleanCmd)}</code></div>
+        <div class="row-between">
+          <strong>命令解读</strong>
+          <button class="btn sm" onclick="copyText(currentCopyCmd)">复制原始命令</button>
+        </div>
+        <div style="margin-top:4px;font-size:14px;font-weight:600">${esc(exp.title)}</div>
+        ${breakdownHtml}
+        <div class="cmd-chip wrap" style="margin-top:10px"><code>${esc(rawCmd)}</code></div>
         ${(s.last || d.last) ? `<div class="muted" style="font-size:12.5px;margin-top:8px">最后进度：${esc(s.last || d.last)}</div>` : ''}
       </div>
       <div class="card" style="margin-top:12px">
-        <div class="row-between" style="margin-bottom:8px"><strong>运行日志</strong><button class="btn sm" onclick="loadRunLog('${esc(r.id)}')">刷新日志</button></div>
-        <pre class="log-box" id="detail-log">加载日志中…</pre>
+        <div class="row-between" style="margin-bottom:8px"><strong>运行日志</strong><button class="btn sm" onclick="loadRunLog('${esc(r.id)}', true)">刷新日志</button></div>
+        <pre class="log-box" id="detail-log">${esc(state.logs[r.id] != null ? (state.logs[r.id] || '（暂无日志输出）') : '加载日志中…')}</pre>
       </div>
       <details class="diag">
-        <summary>底层诊断明细（原始命令 / 尝试记录）</summary>
+        <summary>底层诊断明细（尝试记录 / 路径）</summary>
         <pre class="log-box">${esc(JSON.stringify({ source_ref: r.source_ref, cwd: r.cwd, error: r.error, attempts: r.attempts }, null, 2))}</pre>
       </details>`;
   }
 
+  const headTitle = isAgent ? (r.task || r.id) : explainCommand(((r.steps || [])[0]?.detail?.raw_cmd) || r.task || (r.command || []).join(' ')).title;
   $('#detail-root').innerHTML = `
     <div class="row-between" style="margin-bottom:12px">
       <div class="row-gap">
         <button class="btn sm" onclick="showView(state.prevView)">← 返回</button>
         ${pill(r.kind, r.kind === 'rlcr' ? 'RLCR' : (r.kind === 'relay' ? 'Relay' : '作业'))}
-        <strong style="font-size:16px">${esc(r.task || r.id)}</strong>
+        <strong style="font-size:16px">${esc(headTitle)}</strong>
         ${pill(r.status)}
       </div>
       <div class="row-gap">${actions.join('')}</div>
     </div>
     ${bodyHtml}`;
 
-  if (!isAgent) loadRunLog(r.id);
+  if (!isAgent) loadRunLog(r.id, !opt.preserveLog);
 }
 
-async function loadRunLog(id) {
+async function loadRunLog(id, force = false) {
   const el = $('#detail-log');
   if (!el) return;
+  if (state.logInFlight[id]) return;
+  if (!force && state.logs[id] != null) {
+    el.textContent = state.logs[id] || '（暂无日志输出）';
+    return;
+  }
+  state.logInFlight[id] = true;
   try {
     const d = await api('runs/' + encodeURIComponent(id) + '/logs');
-    el.textContent = d.log || '（暂无日志输出）';
-    el.scrollTop = el.scrollHeight;
+    state.logs[id] = d.log || '';
+    const box = $('#detail-log');
+    if (box && state.detailId === id) {
+      box.textContent = state.logs[id] || '（暂无日志输出）';
+      box.scrollTop = box.scrollHeight;
+    }
   } catch (e) {
-    el.textContent = '日志读取失败：' + e.message;
+    const box = $('#detail-log');
+    if (box && state.detailId === id) box.textContent = '日志读取失败：' + e.message;
+  } finally {
+    state.logInFlight[id] = false;
   }
 }
 
@@ -1408,12 +1721,20 @@ $('#form-relay').onsubmit = async (e) => {
 
 refreshAll();
 loadTemplates();
-setInterval(refreshAll, 4000);
+setInterval(() => {
+  refreshAll();
+  if (state.view === 'detail' && state.detailId) openDetail(state.detailId, { silent: true });
+}, 6000);
 try {
+  let sseTimer = null;
   const es = new EventSource(API_BASE + 'events/stream');
   es.addEventListener('record', () => {
-    refreshAll();
-    if (state.view === 'detail' && state.detailId) openDetail(state.detailId);
+    if (sseTimer) return;
+    sseTimer = setTimeout(() => {
+      sseTimer = null;
+      refreshAll();
+      if (state.view === 'detail' && state.detailId) openDetail(state.detailId, { silent: true });
+    }, 1200);
   });
   es.onerror = () => { $('#live-dot').className = 'dot warn'; $('#live-txt').textContent = '重连中'; };
 } catch (_) {}
