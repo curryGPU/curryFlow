@@ -460,33 +460,35 @@ def resolve_bin(name: str) -> str:
     return name
 
 
+ORCA_DEFAULT_AGENTS = {"codex", "agy", "antigravity", "claude", "pi", "opencode", "opencode2", "dsh"}
+
+
 def parse_role_spec(role: str) -> dict[str, str]:
     """Parse Humanize-2-style role spec into harness, agent, model, effort.
 
-    Examples:
-      - codex / codex:gpt-6.3-astra
-      - agy / agy:gemini-4-neon@high -> routed via Orca antigravity
-      - antigravity:gemini-4-neon@high -> routed via Orca antigravity
-      - orca:antigravity:gemini-4-neon@high
-      - orca:codex:gpt-6.3-astra@high
-      - shell:<cmd>
+    All Orca-managed agents (codex, agy/antigravity, claude, pi, etc.) route through Orca's
+    native Chat Session API by default so scheduling, auth, and transcripts stay unified.
+    Use explicit `<agent>-cli` (e.g. `codex-cli`, `agy-cli`, `claude-cli`) to bypass Orca.
     """
     raw = str(role or "").strip()
-    head, sep, rest = raw.partition(":")
+    head, _sep, rest = raw.partition(":")
     h = head.strip().lower()
     if h == "shell":
         return {"harness": "shell", "agent": "shell", "model": rest.strip(), "effort": ""}
     if h == "orca":
         agent, _, m_rest = rest.partition(":")
         model, _, effort = m_rest.partition("@")
-        return {"harness": "orca", "agent": agent.strip() or "antigravity", "model": model.strip(), "effort": effort.strip()}
-    if h in {"agy", "antigravity"}:
-        # Direct agy CLI fails location/account eligibility outside Orca; route via Orca antigravity by default.
+        a = agent.strip().lower() or "antigravity"
+        if a == "agy":
+            a = "antigravity"
+        return {"harness": "orca", "agent": a, "model": model.strip(), "effort": effort.strip()}
+    if h in ORCA_DEFAULT_AGENTS:
         model, _, effort = rest.partition("@")
-        return {"harness": "orca", "agent": "antigravity", "model": model.strip(), "effort": effort.strip()}
-    if h == "agy-cli":
+        agent = "antigravity" if h == "agy" else h
+        return {"harness": "orca", "agent": agent, "model": model.strip(), "effort": effort.strip()}
+    if h in {"codex-cli", "agy-cli", "claude-cli"}:
         model, _, effort = rest.partition("@")
-        return {"harness": "agy-cli", "agent": "agy", "model": model.strip(), "effort": effort.strip()}
+        return {"harness": h, "agent": h[:-4], "model": model.strip(), "effort": effort.strip()}
     model, _, effort = rest.partition("@")
     return {"harness": h, "agent": h, "model": model.strip(), "effort": effort.strip()}
 
@@ -579,15 +581,13 @@ def discover_harnesses(*, ttl: float = 30.0) -> dict[str, Any]:
             mid = m["id"]
             if mid.startswith("gemini-"):
                 presets.append({"role": f"orca:antigravity:{mid}@high", "label": f"Orca Antigravity · {m['label']} (High)"})
-    if codex_bin:
-        presets.append({"role": "codex", "label": "Codex CLI（默认模型）"})
+        presets.append({"role": "orca:codex", "label": "Orca Codex（默认模型）"})
         for m in orca_models.get("codex", [])[:3]:
-            presets.append({"role": f"codex:{m['id']}", "label": f"Codex CLI · {m['label']}"})
-    if orca_ready:
-        for m in orca_models.get("codex", [])[:2]:
             presets.append({"role": f"orca:codex:{m['id']}@high", "label": f"Orca Codex · {m['label']} (High)"})
         for m in orca_models.get("pi", [])[:2]:
             presets.append({"role": f"orca:pi:{m['id']}", "label": f"Orca Pi · {m['label']}"})
+    if codex_bin:
+        presets.append({"role": "codex-cli", "label": "Codex 独立 CLI（绕过 Orca）"})
 
     result = {
         "local_machine": local_machine,
@@ -595,14 +595,54 @@ def discover_harnesses(*, ttl: float = 30.0) -> dict[str, Any]:
         "codex_ready": bool(codex_bin),
         "orca_environments": orca_environments,
         "agent_hosts": agent_hosts,
-        "default_builder": "orca:antigravity:gemini-4-neon@high" if orca_ready else "codex",
-        "default_reviewer": "codex" if codex_bin else "orca:antigravity:gemini-4-carbon@high",
-        "default_relay_agents": "codex,orca:antigravity:gemini-4-neon@high" if (codex_bin and orca_ready) else ("codex" if codex_bin else "orca:antigravity:gemini-4-neon@high"),
+        "default_builder": "orca:antigravity:gemini-4-neon@high" if orca_ready else "codex-cli",
+        "default_reviewer": "orca:codex" if orca_ready else "codex-cli",
+        "default_relay_agents": "orca:codex,orca:antigravity:gemini-4-neon@high" if orca_ready else "codex-cli",
         "orca_models": orca_models,
         "presets": presets,
     }
     _HARNESS_CACHE = (now(), result)
     return result
+
+
+def _extract_orca_reply(read_payload: dict[str, Any]) -> str:
+    """Extract the latest assistant response text from `orca agent read --json`."""
+    res = read_payload.get("result") or read_payload
+    entries = list(res.get("entries") or [])
+    if not entries:
+        return ""
+    last_user_idx = -1
+    for i, e in enumerate(entries):
+        if isinstance(e, dict) and str(e.get("role") or "").lower() == "user":
+            last_user_idx = i
+    tail = entries[last_user_idx + 1 :] if last_user_idx >= 0 else entries
+    chunks = [
+        str(e.get("text") or "").strip()
+        for e in tail
+        if isinstance(e, dict) and str(e.get("role") or "").lower() == "assistant" and str(e.get("text") or "").strip()
+    ]
+    if chunks:
+        return "\n\n".join(chunks)
+    for e in reversed(entries):
+        if isinstance(e, dict) and str(e.get("role") or "").lower() == "assistant" and str(e.get("text") or "").strip():
+            return str(e["text"]).strip()
+    return ""
+
+
+def _orca_err_msg(proc: subprocess.CompletedProcess[str]) -> str:
+    raw = (proc.stdout or "").strip() or (proc.stderr or "").strip()
+    try:
+        doc = json.loads(raw)
+        err = doc.get("error")
+        if isinstance(err, dict):
+            code = err.get("code") or ""
+            msg = err.get("message") or ""
+            return f"{code}: {msg}".strip(": ")
+        if err:
+            return str(err)
+    except ValueError:
+        pass
+    return (raw or f"orca exit {proc.returncode}")[-500:]
 
 
 def _run_orca_role(
@@ -619,165 +659,223 @@ def _run_orca_role(
     reuse_dispatch: str | None = None,
     on_log: Any = None,
 ) -> dict[str, Any]:
-    """Run one turn through Orca orchestration (local or paired remote server via --on)."""
+    """Run one turn through Orca's native Chat Session API (`agent launch` / `send` / `wait` / `read`).
+
+    Works headlessly from background daemons without requiring ORCA_TERMINAL_HANDLE, and supports
+    both local and paired remote Orca hosts (`--environment local` or `--environment <host>`).
+    """
     orca_bin = resolve_bin("orca")
     env = {**os.environ, "PATH": _extra_path()}
+    env.pop("ORCA_TERMINAL_HANDLE", None)
     out_dir.mkdir(parents=True, exist_ok=True)
     answer_file = out_dir / "answer.md"
     stream_file = out_dir / "stream.log"
+    prompt_file = out_dir / "prompt.md"
+    prompt_file.write_text(prompt_text, encoding="utf-8")
 
     remote = bool(host and not is_local_host(host))
-    remote_answer = f"/tmp/cf-orca-ans-{os.getpid()}-{int(time.time() * 1000)}.md" if remote else None
-    target_cwd = _resolve_remote_abs_cwd(host, cwd) if (remote and host) else cwd
-    receipt_path = remote_answer if remote else str(answer_file)
+    orca_env = host if (remote and host) else "local"
+    target_cwd = _resolve_remote_abs_cwd(host, cwd) if (remote and host) else str(Path(cwd).expanduser().resolve())
 
-    orca_prompt = (
-        prompt_text.rstrip()
-        + f"\n\n---\n【控制面回执要求】完成后请把最终中文答复写入仓库外文件 `{receipt_path}`（严禁写入目标代码仓库），并在最终回复中给出完整中文结论，随后调用 `worker_done` 报告结束。\n"
-    )
-    prompt_file = out_dir / "prompt.md"
-    prompt_file.write_text(orca_prompt, encoding="utf-8")
+    logs: list[str] = []
+
+    def _rec(line: str) -> None:
+        logs.append(line)
+        stream_file.write_text("\n".join(logs) + "\n", encoding="utf-8")
+        if on_log:
+            on_log(line)
 
     started = now()
-    dispatch_id: str | None = None
+    session_id = str(reuse_dispatch or "").strip() or None
+    if session_id and session_id.startswith("orca_session_id:"):
+        session_id = session_id[len("orca_session_id:") :]
+
     try:
-        if reuse_dispatch:
-            cmd = [
+        if not session_id:
+            launch_cmd = [
                 orca_bin,
-                "orchestration",
-                "send",
+                "agent",
+                "launch",
                 "--environment",
-                "local",
-                "--to",
-                f"dispatch:{reuse_dispatch}",
-                "--type",
-                "dispatch",
-                "--subject",
-                task_title,
-                "--body-file",
-                str(prompt_file),
-                "--json",
-            ]
-        else:
-            cmd = [
-                orca_bin,
-                "orchestration",
-                "worker-start",
-                "--environment",
-                "local",
-            ]
-            if remote and host:
-                cmd += ["--on", host]
-            cmd += [
-                "--worktree",
-                f"path:{target_cwd}",
+                orca_env,
                 "--agent",
                 spec["agent"],
-                "--task-title",
-                task_title,
-                "--spec-file",
-                str(prompt_file),
+                "--surface",
+                "chat",
+                "--worktree",
+                f"path:{target_cwd}",
                 "--json",
             ]
             if spec["model"]:
-                cmd += ["--model", spec["model"]]
+                launch_cmd += ["--model", spec["model"]]
                 if spec["effort"]:
-                    cmd += ["--effort", spec["effort"]]
-            if keep_open:
-                cmd.append("--keep-open")
+                    launch_cmd += ["--effort", spec["effort"]]
 
-        start_proc = subprocess.run(cmd, cwd=None if remote else cwd, env=env, capture_output=True, text=True, timeout=90)
-        stream_file.write_text(
-            f"$ {' '.join(shlex.quote(x) for x in cmd)}\n" + (start_proc.stdout or "") + (start_proc.stderr or ""),
-            encoding="utf-8",
-        )
-        if on_log:
-            on_log(f"[orca] launched {spec['agent']} ({spec['model'] or 'default'}) exit={start_proc.returncode}")
-        if start_proc.returncode != 0:
-            err = (start_proc.stderr or start_proc.stdout or f"orca exit {start_proc.returncode}").strip()[-500:]
-            return {"exit_code": start_proc.returncode, "timed_out": False, "cancelled": False, "answer": "", "error": err, "seconds": round(now() - started, 1)}
-        receipt = json.loads(start_proc.stdout or "{}")
-        res_obj = receipt.get("result") or receipt
-        dispatch_id = res_obj.get("dispatchId") or res_obj.get("dispatch_id") or reuse_dispatch
-        if not dispatch_id:
-            return {"exit_code": 1, "timed_out": False, "cancelled": False, "answer": "", "error": "orca did not return dispatchId", "seconds": round(now() - started, 1)}
+            _rec(f"$ {' '.join(shlex.quote(x) for x in launch_cmd)}")
+            lp = subprocess.run(launch_cmd, env=env, capture_output=True, text=True, timeout=90)
+            if lp.returncode != 0:
+                err_first = _orca_err_msg(lp)
+                # Auto-register the repository/folder in Orca if not yet imported, then retry once.
+                if any(tok in err_first.lower() for tok in ("worktree", "not found", "no matching", "unknown", "workspace")):
+                    add_cmd = [orca_bin, "repo", "add", "--environment", orca_env, "--path", target_cwd, "--json"]
+                    _rec(f"[orca] workspace not registered; importing via: {' '.join(shlex.quote(x) for x in add_cmd)}")
+                    subprocess.run(add_cmd, env=env, capture_output=True, text=True, timeout=60)
+                    lp = subprocess.run(launch_cmd, env=env, capture_output=True, text=True, timeout=90)
+            if lp.stdout:
+                _rec(lp.stdout.strip())
+            if lp.stderr:
+                _rec(lp.stderr.strip())
+            if lp.returncode != 0:
+                err = _orca_err_msg(lp)
+                answer_file.write_text(f"Orca 启动失败：{err}\n", encoding="utf-8")
+                return {
+                    "exit_code": lp.returncode,
+                    "timed_out": False,
+                    "cancelled": False,
+                    "answer": "",
+                    "error": err,
+                    "seconds": round(now() - started, 1),
+                }
+            ldoc = json.loads(lp.stdout or "{}")
+            lres = ldoc.get("result") or ldoc
+            outcome = lres.get("outcome") or {}
+            session_id = str(outcome.get("sessionId") or lres.get("sessionId") or "").strip()
+            if not session_id:
+                err = f"orca agent launch did not return a chat sessionId (outcome={outcome})"
+                answer_file.write_text(f"Orca 启动失败：{err}\n", encoding="utf-8")
+                return {"exit_code": 1, "timed_out": False, "cancelled": False, "answer": "", "error": err, "seconds": round(now() - started, 1)}
+            _rec(f"[orca] launched {spec['agent']} ({spec['model'] or 'default'}) on {orca_env} session={session_id}")
+            if task_title:
+                subprocess.run(
+                    [orca_bin, "chat", "rename", "--environment", orca_env, "--session", session_id, "--name", task_title[:80], "--json"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+
+        send_cmd = [
+            orca_bin,
+            "agent",
+            "send",
+            "--environment",
+            orca_env,
+            f"orca_session_id:{session_id}",
+            prompt_text,
+            "--json",
+        ]
+        sp = subprocess.run(send_cmd, env=env, capture_output=True, text=True, timeout=60)
+        if sp.returncode != 0:
+            err = _orca_err_msg(sp)
+            _rec(f"[orca] send failed: {err}")
+            answer_file.write_text(f"Orca 发送消息失败：{err}\n", encoding="utf-8")
+            return {
+                "exit_code": sp.returncode,
+                "timed_out": False,
+                "cancelled": False,
+                "answer": "",
+                "dispatch_id": session_id,
+                "error": err,
+                "seconds": round(now() - started, 1),
+            }
+        sdoc = json.loads(sp.stdout or "{}")
+        sres = sdoc.get("result") or sdoc
+        req_id = str(
+            (sres.get("receipt") or {}).get("requestId")
+            or (sres.get("mutation") or {}).get("requestId")
+            or sres.get("requestId")
+            or ""
+        ).strip()
+        if not req_id:
+            err = "orca agent send did not return requestId"
+            _rec(f"[orca] {err}")
+            return {"exit_code": 1, "timed_out": False, "cancelled": False, "answer": "", "dispatch_id": session_id, "error": err, "seconds": round(now() - started, 1)}
+        _rec(f"[orca] sent turn request={req_id} session={session_id}")
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        return {"exit_code": 127, "timed_out": False, "cancelled": False, "answer": "", "error": f"orca launch failed: {exc}", "seconds": round(now() - started, 1)}
+        err = f"orca launch/send failed: {exc}"
+        _rec(f"[orca] {err}")
+        answer_file.write_text(err + "\n", encoding="utf-8")
+        return {"exit_code": 127, "timed_out": False, "cancelled": False, "answer": "", "error": err, "seconds": round(now() - started, 1)}
 
     deadline = started + max(30, int(timeout_sec))
     timed_out = False
     cancelled = False
-    final_state = "running"
+    turn_ok = False
+    wait_err = ""
 
     while True:
         if stop_event.is_set():
             cancelled = True
-            subprocess.run([orca_bin, "orchestration", "worker-stop", "--environment", "local", "--dispatch", dispatch_id, "--json"], env=env, capture_output=True, timeout=30)
+            _rec("[orca] stop requested; aborting wait")
             break
-        if now() >= deadline:
+        remaining = deadline - now()
+        if remaining <= 0:
             timed_out = True
-            subprocess.run([orca_bin, "orchestration", "worker-stop", "--environment", "local", "--dispatch", dispatch_id, "--json"], env=env, capture_output=True, timeout=30)
+            _rec("[orca] turn budget reached; stopping wait")
             break
+        chunk = max(5, min(30, int(remaining)))
         try:
-            show = subprocess.run(
-                [orca_bin, "orchestration", "worker-show", "--environment", "local", "--dispatch", dispatch_id, "--json"],
+            wp = subprocess.run(
+                [orca_bin, "agent", "wait", "--environment", orca_env, req_id, "--timeout", str(chunk), "--json"],
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=20,
+                timeout=chunk + 25,
             )
-            if show.returncode == 0 and show.stdout.strip():
-                sd = json.loads(show.stdout)
-                r = sd.get("result") or sd
-                stage = str(r.get("stage") or "").lower()
-                st = str(r.get("state") or "").lower()
-                if stage == "settled" or st in {"succeeded", "failed", "cancelled", "stopped", "lost"}:
-                    final_state = st or stage
-                    break
-        except (OSError, subprocess.SubprocessError, ValueError):
-            pass
-        time.sleep(3.0)
+            wdoc = json.loads(wp.stdout or "{}") if (wp.stdout or "").strip().startswith("{") else {}
+            wres = wdoc.get("result") or wdoc
+            wstatus = str(wres.get("status") or "").lower()
+            woutcome = str(wres.get("outcome") or "").lower()
+            if wstatus == "done":
+                turn_ok = (woutcome in {"", "success"})
+                if not turn_ok:
+                    wait_err = f"orca turn finished with outcome={woutcome}"
+                _rec(f"[orca] turn done outcome={woutcome or 'success'}")
+                break
+            if wstatus == "timed_out" or wp.returncode == 2:
+                continue
+            if wstatus in {"refused", "fenced", "unproven"}:
+                wait_err = f"orca wait returned status={wstatus}"
+                _rec(f"[orca] {wait_err}")
+                break
+            if wp.returncode != 0:
+                wait_err = _orca_err_msg(wp)
+                _rec(f"[orca] wait error: {wait_err}")
+                break
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            wait_err = f"orca wait exception: {exc}"
+            _rec(f"[orca] {wait_err}")
+            time.sleep(2.0)
 
     answer = ""
-    if remote and host and remote_answer:
-        try:
-            rf = subprocess.run(
-                [*ssh_base(host), f"if [ -s {shlex.quote(remote_answer)} ]; then cat {shlex.quote(remote_answer)}; rm -f {shlex.quote(remote_answer)}; fi"],
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-            if rf.returncode == 0 and rf.stdout.strip():
-                answer = rf.stdout
+    try:
+        rp = subprocess.run(
+            [orca_bin, "agent", "read", "--environment", orca_env, f"orca_session_id:{session_id}", "--limit", "30", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        if rp.returncode == 0 and rp.stdout.strip():
+            rdoc = json.loads(rp.stdout)
+            answer = _extract_orca_reply(rdoc)
+            if answer:
                 answer_file.write_text(answer, encoding="utf-8")
-        except (OSError, subprocess.SubprocessError):
-            pass
-    if not answer and answer_file.is_file() and answer_file.stat().st_size > 0:
-        answer = answer_file.read_text(encoding="utf-8", errors="replace")
-    if not answer:
-        try:
-            rd = subprocess.run(
-                [orca_bin, "orchestration", "worker-read", "--environment", "local", "--dispatch", dispatch_id, "--source", "auto", "--limit", "50", "--json"],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-            if rd.returncode == 0 and rd.stdout.strip():
-                answer = rd.stdout
-                answer_file.write_text(answer, encoding="utf-8")
-        except (OSError, subprocess.SubprocessError):
-            pass
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        _rec(f"[orca] read failed: {exc}")
 
-    exit_code = 124 if timed_out else (0 if final_state == "succeeded" else (143 if cancelled else 1))
-    return {
+    exit_code = 124 if timed_out else (143 if cancelled else (0 if turn_ok else 1))
+    out: dict[str, Any] = {
         "exit_code": exit_code,
         "timed_out": timed_out,
         "cancelled": cancelled,
         "answer": answer,
-        "dispatch_id": dispatch_id,
+        "dispatch_id": session_id,
         "seconds": round(now() - started, 1),
     }
+    if wait_err:
+        out["error"] = wait_err
+    return out
 
 
 def run_agent_role(
@@ -829,7 +927,7 @@ def run_agent_role(
 
     stdin_data: str | None = None
     if remote and host:
-        if harness == "codex":
+        if harness in {"codex", "codex-cli"}:
             mflag = f" --model {shlex.quote(model)}" if model else ""
             rcmd = f"cd {remote_cd_expr(cwd)} && codex exec -s workspace-write -C . -o {shlex.quote(remote_ans or '')}{mflag} -"
             cmd = [*ssh_base(host), rcmd]
@@ -838,7 +936,7 @@ def run_agent_role(
             mflag = f" --model {shlex.quote(model)}" if model else ""
             rcmd = f"cd {remote_cd_expr(cwd)} && agy -p {shlex.quote(prompt_text)} --sandbox --dangerously-skip-permissions --output-format text{mflag}"
             cmd = [*ssh_base(host), rcmd]
-        elif harness == "claude":
+        elif harness in {"claude", "claude-cli"}:
             mflag = f" --model {shlex.quote(model)}" if model else ""
             rcmd = f"cd {remote_cd_expr(cwd)} && claude -p {shlex.quote(prompt_text)} --output-format text{mflag}"
             cmd = [*ssh_base(host), rcmd]
@@ -850,7 +948,7 @@ def run_agent_role(
         else:
             raise ValueError(f"unsupported agent harness: {role}")
     else:
-        if harness == "codex":
+        if harness in {"codex", "codex-cli"}:
             cmd = [resolve_bin("codex"), "exec", "-s", "workspace-write", "-C", cwd, "-o", str(answer_file)]
             if model:
                 cmd += ["--model", model]
@@ -860,7 +958,7 @@ def run_agent_role(
             cmd = [resolve_bin("agy"), "-p", prompt_text, "--sandbox", "--dangerously-skip-permissions", "--output-format", "text"]
             if model:
                 cmd += ["--model", model]
-        elif harness == "claude":
+        elif harness in {"claude", "claude-cli"}:
             cmd = [resolve_bin("claude"), "-p", prompt_text, "--output-format", "text"]
             if model:
                 cmd += ["--model", model]
@@ -1371,15 +1469,19 @@ class AgentFlowRunner:
                 }
                 if not dirty:
                     stalled += 1
+                    failed_launch = bool(res.get("error") or (res["exit_code"] != 0 and not res["timed_out"]))
+                    err_summary = f"Agent 启动/执行失败：{str(res.get('error') or ('exit ' + str(res['exit_code'])))[:180]}"
+                    if failed_launch:
+                        ws.append_log(f"[error] {err_summary}")
                     self.store.upsert_round(
                         run_id,
                         round_no,
                         role="relay",
                         agent=agent,
-                        status="done",
-                        verdict="NO_CHANGES",
+                        status="failed" if failed_launch else "done",
+                        verdict="ERROR" if failed_launch else "NO_CHANGES",
                         commit_sha=base_sha,
-                        summary=f"无代码改动 · {one_line}",
+                        summary=err_summary if failed_launch else f"无代码改动 · {one_line}",
                         timed_out=res["timed_out"],
                         artifacts=artifacts,
                         ended_at=now(),

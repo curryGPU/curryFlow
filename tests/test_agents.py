@@ -136,7 +136,7 @@ class AgentFlowTests(unittest.TestCase):
         self.assertFalse((repo / "plan.md").exists())
 
     def test_parse_role_spec_routes_agy_through_orca(self):
-        from cf.agents import parse_role_spec
+        from cf.agents import _extract_orca_reply, parse_role_spec
 
         self.assertEqual(parse_role_spec("agy"), {"harness": "orca", "agent": "antigravity", "model": "", "effort": ""})
         self.assertEqual(
@@ -147,7 +147,24 @@ class AgentFlowTests(unittest.TestCase):
             parse_role_spec("orca:codex:gpt-6.3-astra@high"),
             {"harness": "orca", "agent": "codex", "model": "gpt-6.3-astra", "effort": "high"},
         )
-        self.assertEqual(parse_role_spec("codex"), {"harness": "codex", "agent": "codex", "model": "", "effort": ""})
+        # Codex and Claude also route through Orca by default; explicit *-cli opts out.
+        self.assertEqual(parse_role_spec("codex"), {"harness": "orca", "agent": "codex", "model": "", "effort": ""})
+        self.assertEqual(parse_role_spec("claude"), {"harness": "orca", "agent": "claude", "model": "", "effort": ""})
+        self.assertEqual(parse_role_spec("codex-cli"), {"harness": "codex-cli", "agent": "codex", "model": "", "effort": ""})
+
+        reply = _extract_orca_reply(
+            {
+                "result": {
+                    "entries": [
+                        {"role": "user", "text": "old"},
+                        {"role": "assistant", "text": "old reply"},
+                        {"role": "user", "text": "new prompt"},
+                        {"role": "assistant", "text": "做了什么：优化完成"},
+                    ]
+                }
+            }
+        )
+        self.assertEqual(reply, "做了什么：优化完成")
 
     def test_parse_review_verdict(self):
         parsed = parse_review_verdict("AC 已覆盖 3/4 | 被忘掉的 0 | 不成立的推迟 0\nMainline Progress Verdict: STALLED\n")

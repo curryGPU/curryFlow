@@ -571,13 +571,13 @@ details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
           <input name="branch" placeholder="留空自动用 rlcr/<任务名>">
         </div>
         <div class="field">
-          <label>Builder 角色（Orca / Codex）</label>
-          <input name="builder" id="rlcr-builder-input" list="dl-roles" value="orca:antigravity:gemini-4-neon@high" placeholder="orca:antigravity:gemini-4-neon@high / codex">
-          <div class="hint">agy / antigravity / orca:* 自动通过 Orca 在所选 Agent 机器拉起；codex 在该机器运行 CLI。</div>
+          <label>Builder 角色（全部经 Orca 启动）</label>
+          <input name="builder" id="rlcr-builder-input" list="dl-roles" value="orca:antigravity:gemini-4-neon@high" placeholder="orca:antigravity:gemini-4-neon@high / orca:codex">
+          <div class="hint">codex / agy / antigravity / claude / orca:* 全部默认走 Orca 统一调度（共用账号与侧栏会话）；如需绕过 Orca 可填 codex-cli。</div>
         </div>
         <div class="field">
           <label>Reviewer 角色（每轮全新只读）</label>
-          <input name="reviewer" id="rlcr-reviewer-input" list="dl-roles" value="codex" placeholder="codex / orca:antigravity:gemini-4-carbon@high">
+          <input name="reviewer" id="rlcr-reviewer-input" list="dl-roles" value="orca:codex" placeholder="orca:codex / orca:antigravity:gemini-4-carbon@high">
           <div class="hint">推荐与 Builder 不同家模型交叉评审。</div>
         </div>
         <div class="field">
@@ -656,8 +656,8 @@ details.diag[open] > summary { margin-bottom: 10px; color: var(--ink); }
         </div>
         <div class="field full">
           <label>轮换 Agent 顺序（逗号分隔，2–3 个）</label>
-          <input name="agents" id="relay-agents-input" value="codex,orca:antigravity:gemini-4-neon@high" placeholder="例如 codex,orca:antigravity:gemini-4-neon@high">
-          <div class="hint" id="harness-hint">agy / antigravity 自动经 Orca 调度启动，codex 在所选 Agent 机器上运行 CLI。</div>
+          <input name="agents" id="relay-agents-input" value="orca:codex,orca:antigravity:gemini-4-neon@high" placeholder="例如 orca:codex,orca:antigravity:gemini-4-neon@high">
+          <div class="hint" id="harness-hint">codex / agy / antigravity / claude 全部默认走 Orca 统一调度启动（侧栏实时可见，共用 Orca 账号）。</div>
         </div>
         <div class="field">
           <label>验收命令（决定留下或归档退回）</label>
@@ -1961,12 +1961,11 @@ async function loadTemplates() {
     const hint = $('#harness-hint');
     if (hint) {
       const parts = [];
-      parts.push(h.orca_ready ? 'Orca 已连接（支持 antigravity / codex / pi）' : 'Orca 未连接');
+      parts.push(h.orca_ready ? 'Orca 已连接（Codex / Antigravity / Claude / Pi 全部走 Orca 统一启动）' : 'Orca 未连接');
       if ((h.orca_environments || []).length) {
         parts.push('远端 Orca 已配对：' + h.orca_environments.map((e) => e.name).join(', '));
       }
-      parts.push(h.codex_ready ? 'Codex CLI 可用' : '未检测到 Codex CLI');
-      hint.textContent = parts.join(' · ') + '；agy / antigravity 自动经 Orca 调度启动。';
+      hint.textContent = parts.join(' · ') + '；绕过 Orca 才需写 codex-cli。';
     }
     updateCliPreviews();
   } catch (_) {}
