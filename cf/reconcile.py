@@ -112,23 +112,36 @@ class FlowReconciler:
         found = ""
         for repo_dir in self._project_repo_dirs(project):
             try:
-                # 1. Exact branch tip match (local first, then remote)
+                # 1. Exact branch tip match (local first, then remote; skip symbolic */HEAD)
                 p = subprocess.run(
-                    ["git", "-C", str(repo_dir), "branch", "-a", "--points-at", sha, "--format=%(refname:short)"],
+                    ["git", "-C", str(repo_dir), "branch", "-a", "--points-at", sha, "--format=%(refname)"],
                     capture_output=True,
                     text=True,
                     timeout=3,
                 )
                 if p.returncode == 0 and p.stdout.strip():
-                    refs = [r.strip() for r in p.stdout.splitlines() if r.strip() and not r.strip().endswith("/HEAD")]
-                    local_refs = [r for r in refs if not r.startswith("origin/")]
-                    non_main = [r for r in local_refs if r != "main"]
-                    if non_main:
-                        found = non_main[0]
+                    local_refs: list[str] = []
+                    remote_refs: list[str] = []
+                    for line in p.stdout.splitlines():
+                        ref = line.strip()
+                        if not ref or ref.endswith("/HEAD"):
+                            continue
+                        if ref.startswith("refs/heads/"):
+                            local_refs.append(ref[len("refs/heads/"):])
+                        elif ref.startswith("refs/remotes/"):
+                            parts = ref[len("refs/remotes/"):].split("/", 1)
+                            if len(parts) == 2 and parts[1] != "HEAD":
+                                remote_refs.append(parts[1])
+                    non_main_local = [r for r in local_refs if r != "main"]
+                    non_main_remote = [r for r in remote_refs if r != "main"]
+                    if non_main_local:
+                        found = non_main_local[0]
                     elif local_refs:
                         found = local_refs[0]
-                    elif refs:
-                        found = refs[0][len("origin/"):] if refs[0].startswith("origin/") else refs[0]
+                    elif non_main_remote:
+                        found = non_main_remote[0]
+                    elif remote_refs:
+                        found = remote_refs[0]
                     if found:
                         break
                 # 2. Check current checked-out worktree HEAD / ancestor branch
