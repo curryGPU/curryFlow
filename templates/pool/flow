@@ -1051,7 +1051,7 @@ def op_start():
             "--label", f"cf.project={project}",
             "--label", f"cf.commit={sha}",
             "--label", f"cf.branch={REQ.get('branch') or ''}",
-            "--label", f"cf.title={re.sub(r'\s+', ' ', str(REQ.get('title') or '')).strip()[:180]}",
+            "--label", f"cf.title={' '.join(str(REQ.get('title') or '').split())[:180]}",
             "--label", f"cf.who={REQ['who']}",
             "--label", f"cf.cmd={clean_cmd_label}",
             "--label", f"cf.start={start_ts}",
