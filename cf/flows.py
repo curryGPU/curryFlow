@@ -44,7 +44,7 @@ class FlowRegistry:
     def list(self) -> list[FlowSpec]:
         specs = [
             FlowSpec("flow-job", "在机器池容器/槽位运行干净的编译或验收命令", source="builtin", kind="flow-job"),
-            FlowSpec("rlcr", "固定计划长任务：单一 Builder 持续推进 + 每轮全新只读 Reviewer", source="builtin", kind="rlcr"),
+            FlowSpec("rlcr", "固定计划长任务：每轮全新 Builder 推进 + 每轮全新只读 Reviewer", source="builtin", kind="rlcr"),
             FlowSpec("relay", "多模型接力开发：每轮全新会话、仓库外 TASK.md、自动验收与存档回滚", source="builtin", kind="relay"),
             FlowSpec("shell", "在本机运行受控命令并留档日志", source="builtin", kind="manual"),
             FlowSpec("ci", "按项目 ci/accept --plan 分阶段执行验收", source="builtin", kind="ci"),

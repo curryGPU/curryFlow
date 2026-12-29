@@ -4,7 +4,7 @@ description: >-
   多机开发、统一控制面与长任务 Agent 编排（RLCR / Relay）的唯一入口。给一个项目引导出流程（探测机器、定验收阶段与判据、
   生成 ci/accept / docs/pages.json / tools/publish-docs / AGENTS.md / .gitignore 接入机器池）；
   管理机器池（machines 仓库、每分钟心跳 beat、flow run 拓扑切核调度、curryPlan 机器页与文档同源发布）；
-  驱动与监控统一控制面（cf daemon / Web 控制面），并以零代码库污染的仓库外 spec.md 机制运行 RLCR（固定计划：单一 Builder + 每轮全新只读 Reviewer）
+  驱动与监控统一控制面（cf daemon / Web 控制面），并以零代码库污染的仓库外 spec.md 机制运行 RLCR（固定计划：每轮全新 Builder + 每轮全新只读 Reviewer）
   和 Relay（开放优化/重构：2–3 个模型轮换接力、自动验收与存档回滚）。
   触发于："用 curryFlow 引导 X"、"给项目搭多机流程"、"加一台机器"、"看机器负载 / 槽位"、"在机器池上跑个作业"、
   "发到 curryPlan"、"写个方案页"、"用 rlcr"、"按计划推进"、"照这个 plan 做完"、"builder 加 reviewer"、
@@ -53,20 +53,21 @@ curryPlan 机                收心跳、托管控制面前端、每分钟自动
 
 ---
 
-## 二、RLCR：按计划推进（单一 Builder + 每轮全新只读 Reviewer）
+## 二、RLCR：按计划推进（每轮全新 Builder + 每轮全新只读 Reviewer）
 
-适合**目标与验收标准已明确**的长任务：一个 Builder 持续推进，每轮验收后由**全新只读 Reviewer** 独立挑刺并给出收敛判决，直到全部 AC 达成。
+适合**目标与验收标准已明确**的长任务：**每轮都换一个全新干净上下文的 Builder**（防止单会话滚到 500K 满窗腐烂上下文），只靠仓库外 `spec.md`、`tracker.md`、上轮 `feedback.md` 与真实 Git 代码交接；每轮聚焦 1 个小里程碑并在单轮预算内收口，验收后由**全新只读 Reviewer** 独立挑刺并给出收敛判决，直到全部 AC 达成。
 
 ### 启动方式（两条路径同源上屏）
-1. **Web 控制面 / CLI 直接驱动**（由 `cf daemon` 自动循环调度、验收、评审、暂停/恢复/Steer）：
+1. **Web 控制面 / CLI 直接驱动**（由 `cf daemon` 自动循环调度、每轮新开 Builder & Reviewer、验收、暂停/恢复/Steer）：
    ```sh
-   ./bin/cf rlcr start --name <任务名> --project <项目> --cwd <仓库路径> \
-     --builder claude --reviewer codex --accept "./ci/accept" --spec-file /tmp/plan.md
+   cf rlcr start --name <任务名> --project <项目> --host <macmini2|aimax> --cwd <仓库路径> \
+     --builder orca:antigravity:gemini-4-neon@high --reviewer orca:codex \
+     --accept "./ci/accept" --accept-executor flow --spec-file /tmp/plan.md
    ```
 2. **聊天主会话编排（用 Orca worker 跑，同步进控制面）**：
    - 先一次问清：Builder（agent/模型）、Reviewer（默认不同家或不同模型）、验收命令与位置（本机或机器池）、分支/工作区（默认 `rlcr/<名字>`）、最多轮数（默认 12）与全面对齐间隔（默认 5）。
-   - 用 `./bin/cf rlcr start --external-only --name <名字> --project <项目> --cwd <目录> --builder ... --reviewer ... --spec "<plan内容>"` 在控制面注册任务，拿到 `<RUN-ID>` 与仓库外运行目录 `~/.local/state/curryflow/runs/<RUN-ID>/`。
-   - **第 0 轮**：用 `orca orchestration worker-start --keep-open` 起常驻 Builder（指向仓库外运行目录的 `rounds/round-00/prompt.md`，不往仓库写 `plan.md`）。
+   - 用 `cf rlcr start --external-only --name <名字> --project <项目> --cwd <目录> --builder ... --reviewer ... --spec "<plan内容>"` 在控制面注册任务，拿到 `<RUN-ID>` 与仓库外运行目录 `~/.local/state/curryflow/runs/<RUN-ID>/`。
+   - **每一轮 Builder 都新开干净会话**：每轮从零起一个全新 Builder（严禁跨轮复用 `--keep-open` 滚雪球），把仓库外最新 `spec.md`、`tracker.md`、上轮 `feedback.md` 和最近 `git log` 喂给它；每轮只做实 1 个小里程碑 / 1~2 条 AC，先批量定位再并行读文件。
    - **每轮收尾**：
      1. 核对提交与仓库洁净（绝无 `plan.md` / `tracker.md` 混入）；
      2. 主会话跑验收（本机或机器池 `flow run`），结果写入仓库外 `rounds/round-NN/accept.md`；
@@ -120,7 +121,7 @@ curryPlan 机                收心跳、托管控制面前端、每分钟自动
 ## 五、协调与机器池（`flow` / `beat` / `status`）
 
 ### 协调原则
-1. **按授权派作业**：不点名机器用 `flow run --project <项目> --threads <N> --mem <大小> -- <命令>`（自动排队，号是 `q:...`）；点名用 `--machine <机器> --slot <槽位>`（加 `--queue` 排队）。不写重试死循环，不占用他人专用槽位。
+1. **按授权派作业**：不点名机器用 `flow run --project <项目> --threads <N> --mem <大小> -- <命令>`（自动选空闲机或排队，号是 `q:...`，**避免无故 `--machine` 锁死单台机干等排队**）；确实需要某台机硬件特性时再点名 `--machine <机器>`（加 `--queue` 排队）。在工作分支正常 `git commit` 后用 `--here` 推送代码，不要在缓存里堆一堆 `patch_all_vN.diff`。不写重试死循环，不占用他人专用槽位。
 2. **长脚本必带 `--title`**：派发多行 `bash -c` / 实验补丁脚本时，务必在 `flow run` 上附带一句中文 `--title "<做什么/测什么>"`（例如 `--title "148-SM v9补丁：timing-record 基准"`），控制面卡片直接显示意图，避免只看到 `bash -c`。
 3. **本地 subagent 只写代码，重活归主会话**：除非明确指定，本地 subagent 只做代码阅读、分析与编辑，不建一堆 git worktree，不起无限阻塞后台进程；编译/仿真/验收由主会话经 `flow run` 放到机器池执行。
 4. **验收与合并**：用 `ci/accept --plan <改动文件...>` 筛阶段并上机器池验收；全绿后快进推 `main`。发版按 `VERSION` 升版本、打 release、校验 sha256，不跟提交走。

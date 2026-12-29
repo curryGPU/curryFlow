@@ -325,6 +325,8 @@ def build_rlcr_builder_prompt(
     steers: list[str],
     summary_path: Path,
     tracker_path: Path,
+    turn_minutes: int = 30,
+    recent_commits: str = "",
 ) -> str:
     steer_block = ""
     if steers:
@@ -333,13 +335,14 @@ def build_rlcr_builder_prompt(
         f"这是第 {round_no} 轮（**漂移修复轮**：已连续 {stalled_streak} 轮停滞）。动代码前先在总结开头写恢复合同（根因 + 唯一主线目标 + 1~2 条 AC）。"
         if drift
         else (
-            f"这是第 {round_no} 轮（起始轮）：围绕整份计划推进核心实现，不要主动把任务往后推。"
+            f"这是第 {round_no} 轮（起始轮）：选定计划中最核心的 1 个起始里程碑推进落地，做小做实，不要试图一轮做完所有事。"
             if round_no == 0
-            else f"这是第 {round_no} 轮：聚焦上一轮反馈里的「主线缺口」和「阻塞问题」；「排队问题」只记录不做。"
+            else f"这是第 {round_no} 轮：聚焦上一轮反馈里的「主线缺口」和「阻塞问题」推进 1~2 条 AC；「排队问题」只记录不做。"
         )
     )
     feedback_block = f"\n## 上一轮评审反馈\n{prev_feedback.strip()}\n" if prev_feedback.strip() else ""
-    return f"""你是 RLCR Builder，在 {cwd} 的分支 {branch} 上按计划推进交付。
+    commits_block = f"\n## 最近提交记录（以真实代码库为准）\n```\n{recent_commits.strip()}\n```\n" if recent_commits.strip() else ""
+    return f"""你是 RLCR 第 {round_no} 轮的**全新 Builder 会话**（每轮清空上下文，防止长会话滚雪球），在 {cwd} 的分支 {branch} 上按计划推进交付。
 {mode_note}
 
 > 重要：计划与跟踪文档由控制面存放在代码库外部。**严禁在目标代码仓库里创建 plan.md / TASK.md / tracker.md**。
@@ -351,8 +354,9 @@ def build_rlcr_builder_prompt(
 
 ## 当前 Tracker（如需更新可写回外部路径：{tracker_path}）
 {tracker_text.strip()}
-{feedback_block}{steer_block}
-## 本轮收尾要求
+{commits_block}{feedback_block}{steer_block}
+## 本轮执行与收尾要求
+- **预算与节奏**：本轮预算约 {turn_minutes} 分钟，只做实本轮聚焦的 1 个里程碑 / 1~2 条 AC 并保证可编译可测；先用 `rg -n` 定位后**批量并行读文件**，避免单次挤牙膏读文件浪费轮次。
 - 改动只针对源码；不要把计划/总结文件写进代码库。
 - 完成后把本轮总结输出在最终回答中（同时控制面会自动保存到 `{summary_path}`），包含：本轮合同、做了什么、改了哪些文件、自测结果、剩余项、想问评审的问题。
 """
@@ -1583,13 +1587,13 @@ class AgentFlowRunner:
             existing_rounds = self.store.list_rounds(run_id)
             start_round = max((int(r["round_no"]) for r in existing_rounds), default=-1) + 1
             stalled = int((run.get("summary") or {}).get("stalled_streak") or 0)
-            builder_dispatch: str | None = (run.get("summary") or {}).get("builder_dispatch_id")
 
             for round_no in range(start_round, max_rounds):
                 if stop_event.is_set():
                     break
                 rdir = ws.round_dir(round_no)
                 prev_sha = _git(cwd, "rev-parse", "HEAD", host=host).stdout.strip() or base_sha
+                recent_commits = _git(cwd, "log", "--oneline", "-10", host=host).stdout.strip()
                 prev_feedback = ""
                 if round_no > 0:
                     pf = ws.round_dir(round_no - 1) / "feedback.md"
@@ -1605,10 +1609,10 @@ class AgentFlowRunner:
                         "phase": "drift_fix" if drift else "building",
                         "current_round": round_no,
                         "active_agent": builder,
-                        "headline": f"第 {round_no} 轮 · Builder ({builder}) {'漂移修复中' if drift else '开发中'}",
+                        "headline": f"第 {round_no} 轮 · 全新 Builder ({builder}) {'漂移修复中' if drift else '开发中'}",
                     },
                 )
-                ws.append_log(f"\n=== RLCR Round {round_no} Builder ({builder} @ {host or 'local'}) ===")
+                ws.append_log(f"\n=== RLCR Round {round_no} Fresh Builder ({builder} @ {host or 'local'}) ===")
                 steers = ws.consume_pending_steers()
                 b_prompt = build_rlcr_builder_prompt(
                     round_no=round_no,
@@ -1622,7 +1626,10 @@ class AgentFlowRunner:
                     steers=steers,
                     summary_path=rdir / "summary.md",
                     tracker_path=ws.tracker_path,
+                    turn_minutes=turn_minutes,
+                    recent_commits=recent_commits,
                 )
+                # Every RLCR round starts a brand-new Builder session (no context snowballing).
                 b_res = run_agent_role(
                     builder,
                     b_prompt,
@@ -1632,13 +1639,10 @@ class AgentFlowRunner:
                     stop_event=stop_event,
                     host=host,
                     task_title=f"rlcr {cfg.get('name') or run_id} 第 {round_no} 轮",
-                    keep_open=True,
-                    reuse_dispatch=builder_dispatch,
+                    keep_open=False,
+                    reuse_dispatch=None,
                     on_log=ws.append_log,
                 )
-                if b_res.get("dispatch_id"):
-                    builder_dispatch = b_res["dispatch_id"]
-                    self.store.update_run(run_id, merge_summary={"builder_dispatch_id": builder_dispatch})
                 if b_res["cancelled"]:
                     break
 

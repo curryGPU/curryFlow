@@ -25,7 +25,7 @@
 
 2. **零仓库污染的长任务 Agent 编排（`RLCR` & `Relay`）**
    - **仓库外任务定义（Out-of-Tree `spec.md`）**：无论是 `RLCR` 的 `plan.md` / `tracker.md`，还是 `Relay` 的 `TASK.md`，统一保存在 `~/.local/state/curryflow/runs/<run-id>/spec.md`（带不可变基线 `spec.orig.md` 与 `spec.history/`），**永远不进入目标 Git 仓库**；每轮通过内联 Prompt 投递给沙箱内 Agent，并在自动提交前经防污染闸门（`sanitize_git_worktree`）拦截任何误建文档。
-   - **`RLCR`（固定计划推进）**：单一 Builder 持续推进 + 每轮验收 + 全新只读 Reviewer 独立评判（`ADVANCED` / `STALLED` / `REGRESSED` / `COMPLETE` 与 AC 覆盖率）；连续 2 轮停滞自动触发漂移修复，连续 3 轮进入 `needs_human` 等待人工拍板或 Steer 注入。
+   - **`RLCR`（固定计划推进）**：每轮全新 Builder 按里程碑推进（防长会话上下文滚雪球） + 每轮验收 + 全新只读 Reviewer 独立评判（`ADVANCED` / `STALLED` / `REGRESSED` / `COMPLETE` 与 AC 覆盖率）；连续 2 轮停滞自动触发漂移修复，连续 3 轮进入 `needs_human` 等待人工拍板或 Steer 注入。
    - **`Relay`（多模型接力优化）**：2–3 个模型（`claude` / `codex` / `agy` 等）轮流全新会话推进，单轮超时硬切，自动运行验收——通过则留下（`KEPT`），失败则打存档分支并回滚基线（`REVERTED`），自动维护精简「已测事实」表。
    - **Web / CLI / 聊天双向打通**：既可从 Web 控制台或 `cf rlcr` / `cf relay` 直接驱动执行、暂停/恢复、在线改 `spec.md`（下轮生效）和 Steer 人工干预，也可在聊天会话用 `--external-only` + `record` 实时上屏监控。
 
