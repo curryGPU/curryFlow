@@ -1241,9 +1241,10 @@ function machineCardHtml(m) {
       }).join(' · ')}</div>`
     : '';
 
-  const jobsHtml = (m.running_jobs || []).map((j) =>
-    `<div class="cmd-chip" style="cursor:pointer" onclick="openDetail('${esc(j.run_id)}')"><code>${esc(j.project ? `[${j.project}] ` : '')}${esc(j.cmd)}</code><span class="mono muted">${esc(j.slot || '')} ${fmtDur(j.secs)}</span></div>`
-  ).join('');
+  const jobsHtml = (m.running_jobs || []).map((j) => {
+    const secs = j.start ? Math.max(0, Math.floor(Date.now() / 1000 - Number(j.start))) : (j.secs || 0);
+    return `<div class="cmd-chip" style="cursor:pointer" onclick="openDetail('${esc(j.run_id)}')"><code>${esc(j.project ? `[${j.project}] ` : '')}${esc(j.cmd)}</code><span class="mono muted">${esc(j.slot || '')} ${fmtDur(secs)}</span></div>`;
+  }).join('');
   const gpus = !(m.gpu_stats || []).length && (m.gpus || []).length ? `<span class="pill">${m.gpus.length} GPU</span>` : '';
   const agePill = m.beat_age_sec != null
     ? `<span class="pill ${m.stale ? 'unreachable' : ''}">${m.stale ? '心跳超时 ' : '心跳 '}${fmtAgeSec(m.beat_age_sec)}</span>`

@@ -319,9 +319,14 @@ class MachineInventory:
         alerts = list(runtime.get("alerts") or [])
         unreachable = set(runtime.get("unreachable") or [])
 
+        now_ts = time.time()
         by_machine: dict[str, list[dict[str, Any]]] = {}
         for job in running_jobs:
             mname = str(job.get("machine") or "")
+            start_ts = job.get("start")
+            elapsed = job.get("secs")
+            if not elapsed and isinstance(start_ts, (int, float)) and start_ts > 0:
+                elapsed = max(0, int(now_ts - float(start_ts)))
             by_machine.setdefault(mname, []).append(
                 {
                     "id": job.get("id"),
@@ -333,7 +338,8 @@ class MachineInventory:
                     "mem_gib": parse_mem_gib(job.get("mem")),
                     "cmd": FlowReconciler.clean_command(job),
                     "last": job.get("last") or "",
-                    "secs": job.get("secs") or 0,
+                    "start": start_ts or 0,
+                    "secs": int(elapsed or 0),
                 }
             )
 
